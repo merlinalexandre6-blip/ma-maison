@@ -1,5 +1,5 @@
 {
- "version": "1.2.1",
- "notes": "Caméras en vidéo directe dans les vignettes, sans clignotement.",
- "sha256": "bf352242dffefe9c8eab8d6e28d77ac173ab8c4b89dca0cb3bf783cc1adf3dd1"
+ "version": "1.3.0",
+ "notes": "Lumières : roue de couleurs, températures de blanc, ambiances par pièce et scènes Hue.",
+ "sha256": "e93cf460972939f780852e3c391b161bddb19237f0d1cfec25def7a3a157deff"
 }

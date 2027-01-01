@@ -194,17 +194,23 @@ async def hue_pair(ip):
 
 async def hue_state():
     u = cfg["hue"]["user"]
-    lights, groups = await asyncio.gather(hue_req("GET", f"/{u}/lights"), hue_req("GET", f"/{u}/groups"))
+    lights, groups, scenes = await asyncio.gather(hue_req("GET", f"/{u}/lights"), hue_req("GET", f"/{u}/groups"),
+                                                  cached("scenes", 300, lambda: hue_req("GET", f"/{u}/scenes")), return_exceptions=True)
+    for x in (lights, groups):
+        if isinstance(x, Exception):
+            raise x
+    scenes = {} if isinstance(scenes, Exception) or not isinstance(scenes, dict) else scenes
     ls = []
     for i, l in lights.items():
         st = l.get("state", {})
         ct = ((l.get("capabilities") or {}).get("control") or {}).get("ct") or {}
         ls.append({"id": i, "name": l.get("name"), "on": st.get("on"), "bri": st.get("bri"), "ct": st.get("ct"),
-                   "hue": st.get("hue"), "sat": st.get("sat"), "mode": st.get("colormode"), "color": "hue" in st,
+                   "hue": st.get("hue"), "sat": st.get("sat"), "xy": st.get("xy"), "mode": st.get("colormode"), "color": "xy" in st or "hue" in st,
                    "ctmin": ct.get("min", 153), "ctmax": min(ct.get("max", 500), 500), "reachable": st.get("reachable"),
                    "model": l.get("productname") or l.get("modelid"), "maker": l.get("manufacturername"),
                    "firmware": l.get("swversion"), "uid": l.get("uniqueid")})
-    rooms = [{"id": i, "name": g.get("name"), "lights": g.get("lights", [])}
+    rooms = [{"id": i, "name": g.get("name"), "lights": g.get("lights", []),
+              "scenes": sorted(({"id": k, "name": x.get("name")} for k, x in scenes.items() if x.get("group") == i), key=lambda x: str(x["name"]))}
              for i, g in groups.items() if g.get("type") in ("Room", "Zone")]
     return {"lights": ls, "rooms": rooms}
 
@@ -697,6 +703,10 @@ async def do(request):
     if a == "light":
         allowed = {"on": bool, "bri": int, "ct": int, "hue": int, "sat": int}
         body = {k: allowed[k](v) for k, v in b["set"].items() if k in allowed}
+        if "xy" in b["set"]:
+            body["xy"] = [round(min(max(float(x), 0.0), 1.0), 4) for x in b["set"]["xy"][:2]]
+        if b.get("group") and re.fullmatch(r"[A-Za-z0-9\-]{1,40}", str(b["set"].get("scene", ""))):
+            body = {"scene": b["set"]["scene"]}
         kind, sub = ("groups", "action") if b.get("group") else ("lights", "state")
         await hue_req("PUT", f"/{cfg['hue']['user']}/{kind}/{int(b['id'])}/{sub}", body)
         cache.pop("hue", None)
