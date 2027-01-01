@@ -1,5 +1,5 @@
 {
- "version": "2.0.0",
- "notes": "Vidéothèque locale : films et séries du NAS, reprise, sous-titres, langues et envoi sur la télé. Une commande à lancer sur le NAS, affichée dans l'onglet Vidéos.",
- "sha256": "7fb724ec3d41586fb43137969687b0019beb4ada1a00c9df155afe0ed60e0351"
+ "version": "2.1.0",
+ "notes": "Appli pour la télé Samsung, pilotable à la télécommande : vidéos, lampes, caméras et aspirateur.",
+ "sha256": "8caa5920941461255595c15fdb610cd0426e48aee8cae38ab011c62dbe8245c3"
 }

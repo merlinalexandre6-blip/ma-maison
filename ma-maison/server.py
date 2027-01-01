@@ -688,6 +688,7 @@ pc = PC()
 MROOT = Path(os.environ.get("MEDIA_ROOT", "/host/srv"))
 MDIR = DATA / "media"
 VIDEO = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".mpg", ".mpeg", ".wmv", ".flv"}
+MIME = {".mkv": "video/x-matroska", ".mp4": "video/mp4", ".m4v": "video/mp4", ".avi": "video/x-msvideo", ".ts": "video/mp2t", ".m2ts": "video/mp2t", ".webm": "video/webm"}
 JUNK = re.compile(r"(?i)[\s.\-_\[(]+(2160p|1080[pi]|720p|480p|4k|uhd|x26[45]|h\.?26[45]|hevc|avc|blu-?ray|bdrip|brrip|web-?(dl|rip)?|hdtv|dvdrip|hdrip|remux|multi|vff|vfq|vf2|vfi|vostfr|truefrench|french|subfrench|hdr(10)?|10bits?|dts|ac3|aac|ddp?5|proper|repack|hdlight)\b.*$")
 EP = re.compile(r"(?i)\bS(\d{1,2})[ ._-]?E(\d{1,3})\b|\b(\d{1,2})x(\d{2,3})\b")
 
@@ -868,12 +869,16 @@ class Media:
         common = {"info": inf, "audio": ai, "title": it["title"]}
         if b.get("old"):
             await self.stop(str(b["old"]))
+        # La télé sait lire elle-même la plupart des fichiers, MKV et Dolby compris : aucun travail pour le NAS
+        if b.get("tv") and not b.get("force") and v["codec"] in ("h264", "hevc", "vp9", "av1", "mpeg4", "mpeg2video") and re.search("mp4|matroska|mpegts|avi", inf["format"]) \
+                and (not a or a is au[0] and a["codec"] in ("aac", "ac3", "eac3", "mp3", "mp2", "opus", "vorbis", "pcm_s16le")):
+            return {**common, "mode": "direct", "url": "/api/media/file?id=" + i, "base": 0}
         if okv and "mp4" in inf["format"] and v["codec"] == "h264" and (not a or a["codec"] in ("aac", "mp3") and a is au[0]) and not b.get("force"):
             return {**common, "mode": "direct", "url": "/api/media/file?id=" + i, "base": 0}
         for sid in sorted(self.ses, key=lambda k: self.ses[k]["last"])[:-1]:
             await self.stop(sid)
         start = min(max(0.0, float(b.get("start") or 0)), max(0, inf["duration"] - 5))
-        copy = okv and not b.get("force")
+        copy = okv and b.get("force") in (None, False, "copie")
         if copy and start:      # une copie démarre sur une image clé : on prend sa position exacte pour garder les sous-titres calés
             _, out = await run("ffprobe", "-v", "error", "-select_streams", str(v["i"]), "-show_entries", "packet=pts_time", "-of", "csv=p=0", "-read_intervals", f"{start}%+#1", it["path"], timeout=30)
             try:
@@ -1031,7 +1036,7 @@ class Media:
     async def cast(self, i, start, host):
         it = self.get(i)
         ext = Path(it["path"]).suffix.lower()
-        mime = {".mkv": "video/x-matroska", ".mp4": "video/mp4", ".m4v": "video/mp4", ".avi": "video/x-msvideo", ".ts": "video/mp2t", ".m2ts": "video/mp2t"}.get(ext, "video/mpeg")
+        mime = MIME.get(ext, "video/mpeg")
         url = f"http://{host}/m/{self.sign(i)}/video{ext}"
         meta = (f'<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1">'
                 f'<dc:title>{escape(it["title"] or it.get("show", "Vidéo"))}</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:{mime}:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000" size="{it["size"]}">{escape(url)}</res></item></DIDL-Lite>')
@@ -1274,7 +1279,8 @@ async def media_img(request):
 
 @R.get("/api/media/file")
 async def media_file(request):
-    return web.FileResponse(media.get(request.query["id"])["path"], headers={"Content-Type": "video/mp4"})
+    p = media.get(request.query["id"])["path"]
+    return web.FileResponse(p, headers={"Content-Type": MIME.get(Path(p).suffix.lower(), "video/mp4")})
 
 
 @R.get("/api/media/info")
@@ -1519,6 +1525,50 @@ async def live(request):
         await far.close()
         await near.close()
     return near
+
+
+@R.get("/tv")
+async def tv_page(request):
+    return web.FileResponse(HERE / "static" / "tv.html", headers={"Cache-Control": "no-cache"})
+
+
+@R.get("/tv.wgt")
+async def tv_wgt(request):
+    """Coquille à installer sur la télé Samsung : elle ouvre la page /tv de ce NAS."""
+    host = check_host(request.host)
+    base, name = f"http://{host}", host.split(":")[0]
+    conf = f"""<?xml version="1.0" encoding="UTF-8"?>
+<widget xmlns="http://www.w3.org/ns/widgets" xmlns:tizen="http://tizen.org/ns/widgets" id="{base}/tv" version="1.0.0" viewmodes="maximized">
+  <access origin="*" subdomains="true"></access>
+  <tizen:allow-navigation>{name}</tizen:allow-navigation>
+  <tizen:application id="MaMaison01.MaMaison" package="MaMaison01" required_version="5.0"/>
+  <content src="index.html"/>
+  <feature name="http://tizen.org/feature/screen.size.normal.1080.1920"/>
+  <icon src="icon.png"/>
+  <name>Ma Maison</name>
+  <tizen:privilege name="http://tizen.org/privilege/internet"/>
+  <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
+  <tizen:profile name="tv-samsung"/>
+  <tizen:setting screen-orientation="landscape" context-menu="disable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
+</widget>
+"""
+    page = """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Ma Maison</title><style>body{margin:0;height:100vh;display:grid;place-content:center;text-align:center;background:#14171c;color:#eef1f4;font:36px sans-serif}</style></head>
+<body><div><h1>Ma Maison</h1><p id="m">Connexion au NAS…</p></div><script>
+var B="@BASE@",seen=false;
+function quit(){try{tizen.application.getCurrentApplication().exit()}catch(e){}}
+try{["MediaPlay","MediaPause","MediaPlayPause","MediaStop","MediaFastForward","MediaRewind","0","1","2","3","4","5","6","7","8","9"].forEach(function(k){try{tizen.tvinputdevice.registerKey(k)}catch(e){}})}catch(e){}
+try{seen=sessionStorage.getItem("seen")==="1"}catch(e){}
+addEventListener("pageshow",function(v){if(v.persisted)quit()});
+addEventListener("keydown",function(v){if(v.keyCode===10009)quit()});
+function go(){var i=new Image();i.onload=function(){try{sessionStorage.setItem("seen","1")}catch(e){}location.href=B+"/tv"};i.onerror=function(){document.getElementById("m").textContent="Le NAS ne répond pas ("+B+"). Nouvel essai…";setTimeout(go,4000)};i.src=B+"/s/icon-180.png?t="+Date.now()}
+var nav=(performance.getEntriesByType("navigation")[0]||{}).type;if(seen&&nav==="back_forward"){quit()}else go();
+</script></body></html>""".replace("@BASE@", base)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("config.xml", conf)
+        z.writestr("index.html", page)
+        z.write(HERE / "static" / "icon-512.png", "icon.png")
+    return web.Response(body=buf.getvalue(), content_type="application/widget", headers={"Content-Disposition": 'attachment; filename="MaMaison.wgt"'})
 
 
 @R.get("/")
