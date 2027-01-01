@@ -535,7 +535,12 @@ async def update_get(name):
                 raise Err("Aucune mise à jour publiée pour l'instant")
             if r.status != 200:
                 raise Err(f"Serveur de mises à jour indisponible ({r.status})")
-            return await r.content.read(10_000_000)
+            data = b""
+            async for chunk in r.content.iter_chunked(65536):
+                data += chunk
+                if len(data) > 10_000_000:
+                    raise Err("Fichier de mise à jour trop gros")
+            return data
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         raise Err("Serveur de mises à jour injoignable") from e
 

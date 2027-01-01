@@ -1,5 +1,5 @@
 {
- "version": "1.1.0",
- "notes": "Aspirateur Dreame, mises à jour depuis l'application, accueil pour grand écran.",
- "sha256": "9ca1aebf59d947543553013af9bd90d9f56b7a43779bcdb5a20632c1542f91b8"
+ "version": "1.1.1",
+ "notes": "Correction du téléchargement des mises à jour.",
+ "sha256": "9c8afc3ae7f4d02e1a34ddc12582e467c422c755c036fe0d2fb1d1602d8a081a"
 }
