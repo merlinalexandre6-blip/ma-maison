@@ -1,5 +1,5 @@
 {
- "version": "2.4.0",
- "notes": "Notifications sur le téléphone avec ntfy : appareil inconnu, aspirateur, disques, température, caméras et mises à jour.",
- "sha256": "86c1fa45259dee5e38ad06763b6d286a7a0878772cb6a0e0f388b88ee5528fb6"
+ "version": "2.5.0",
+ "notes": "Électricité : consommation du Linky par jour, demi-heure et mois, avec le coût et une alerte en cas de grosse consommation.",
+ "sha256": "c8461e11204dd77c286f79b3227935342eec9af041a888b7a08d127f694e0d24"
 }

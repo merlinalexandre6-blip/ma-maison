@@ -1,5 +1,5 @@
 """Ma Maison : serveur local qui parle à la Freebox, Philips Hue, TV Samsung et go2rtc."""
-import asyncio, base64, collections, hashlib, hmac, io, json, os, re, secrets, shutil, signal, socket, time, zipfile
+import asyncio, base64, collections, datetime as dt, hashlib, hmac, io, json, os, re, secrets, shutil, signal, socket, time, zipfile
 from html import escape, unescape
 from pathlib import Path
 from urllib.parse import quote
@@ -1057,7 +1057,7 @@ media = Media()
 # ---------------------------------------------------------------- Notifications (ntfy)
 NTFY = os.environ.get("NTFY_URL", "https://ntfy.sh").rstrip("/")
 ALERTS = {"device": "Appareil inconnu sur le Wi-Fi", "robot": "Aspirateur : problème ou nettoyage fini", "disk": "Disque du NAS presque plein",
-          "heat": "NAS trop chaud", "camera": "Caméra qui ne répond plus", "update": "Ma Maison mise à jour"}
+          "heat": "NAS trop chaud", "camera": "Caméra qui ne répond plus", "elec": "Grosse consommation électrique la veille", "update": "Ma Maison mise à jour"}
 CLEANING = {1, 7, 9, 10, 11, 12, 20, 25, 27, 28, 37, 38, 97}
 
 
@@ -1193,6 +1193,150 @@ class Alerts:
 
 
 alerts = Alerts()
+
+
+# ---------------------------------------------------------------- Électricité (Linky, par Conso API et l'accord donné à Enedis)
+# Service gratuit tenu par une seule personne, qui demande 2 à 3 appels par jour au plus : on s'y tient, sans exception.
+LINKY = os.environ.get("LINKY_URL", "https://conso.boris.sh").rstrip("/")
+
+
+class Elec:
+    def __init__(self):
+        self.file = DATA / "linky.json"
+        try:
+            self.d = json.loads(self.file.read_text())
+        except (OSError, ValueError):
+            self.d = {"days": {}, "curve": {}}
+        self.lock = asyncio.Lock()
+
+    def write(self):
+        tmp = self.file.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.d, f)
+        os.replace(tmp, self.file)
+
+    @staticmethod
+    def prm(token):
+        try:
+            x = token.split(".")[1]
+            sub = json.loads(base64.urlsafe_b64decode(x + "=" * (-len(x) % 4))).get("sub")
+            p = sub[0] if isinstance(sub, list) else sub
+        except (IndexError, ValueError, AttributeError, TypeError):
+            p = None
+        if not re.fullmatch(r"\d{14}", str(p or "")):
+            raise Err("Ce jeton n'est pas valide. Copie-le en entier depuis conso.boris.sh")
+        return p
+
+    async def call(self, kind, start, end):
+        c, today = cfg["linky"], dt.date.today().isoformat()
+        q = self.d
+        if q.get("day") != today:
+            q["day"], q["calls"] = today, 0
+        if q["calls"] >= 3:
+            raise Err("Les 3 demandes autorisées aujourd'hui sont faites. La suite arrive demain.")
+        q["calls"] += 1
+        q["last"] = int(time.time())
+        self.write()
+        try:
+            async with S["http"].get(f"{LINKY}/api/{kind}", params={"pointId": c["prm"], "dateDebut": str(start), "dateFin": str(end)}, timeout=aiohttp.ClientTimeout(total=40),
+                                     headers={"Authorization": "Bearer " + c["token"], "Accept": "application/json", "User-Agent": f"MaMaison/{VERSION} (github.com/{REPO})"}) as r:
+                if r.status == 404:
+                    return []
+                if r.status == 401:
+                    c["stop"] = "Enedis ou Conso API refuse ce jeton. Refais l'accord sur conso.boris.sh, puis reconnecte."
+                elif r.status in (403, 429):
+                    c["stop"] = "Conso API a mis ta connexion en pause. Ma Maison n'insiste pas : réessaie dans quelques jours."
+                if r.status != 200:
+                    store.save()
+                    raise Err(c.get("stop") or f"Le service Linky a un souci (code {r.status}), nouvel essai plus tard")
+                j = await r.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            raise Err("Le service Linky ne répond pas, nouvel essai plus tard") from e
+        step = j.get("pas")
+        return [(str(p["d"]), float(p["v"]), p.get("p") or step) for g in j.get("grandeur") or [] for p in g.get("points") or [] if p.get("v") not in (None, "")]
+
+    async def fetch(self):
+        async with self.lock:
+            today, days = dt.date.today(), self.d["days"]
+            first = not days
+            got = await self.call("consommation_quotidienne", today - dt.timedelta(days=365 if first or max(days) < str(today - dt.timedelta(days=20)) else 21), today)
+            fresh = {d[:10]: round(v) for d, v, _ in got}
+            new = [d for d in fresh if d not in days]
+            days.update(fresh)
+            self.write()
+            if new:
+                try:
+                    pts = await self.call("courbe_de_charge_consommation", today - dt.timedelta(days=7), today)
+                except Err:
+                    pts = []
+                cv = {}
+                for d, v, step in pts:          # l'heure donnée par Enedis est la fin de la demi-heure ; la valeur, des watts moyens
+                    n = int(re.sub(r"\D", "", step or "30") or 30)
+                    t = dt.datetime.fromisoformat(d.replace("T", " ")[:19]) - dt.timedelta(minutes=n)
+                    cv.setdefault(str(t.date()), {}).setdefault(t.hour * 2 + t.minute // 30, []).append(v)
+                for d, x in cv.items():
+                    self.d["curve"][d] = [round(sum(x[i]) / len(x[i])) if i in x else None for i in range(48)]
+                for d in sorted(self.d["curve"])[:-62]:
+                    del self.d["curve"][d]
+                self.write()
+            return new
+
+    def off(self):
+        """Demi-heures creuses, d'après les plages saisies : « 22:00-06:00, 12:30-14:30 »."""
+        out = set()
+        for a, b, c, d in re.findall(r"(\d{1,2})[h:](\d{2})\s*-\s*(\d{1,2})[h:](\d{2})", cfg["linky"].get("hours") or ""):
+            i, j = (int(a) * 2 + int(b) // 30) % 48, (int(c) * 2 + int(d) // 30) % 48
+            while i != j:
+                out.add(i)
+                i = (i + 1) % 48
+        return out
+
+    def view(self):
+        c, days, curve = cfg.get("linky") or {}, self.d["days"], self.d["curve"]
+        off, pf, po = self.off() if c else set(), c.get("price"), c.get("price_off")
+        two = bool(off and po)
+        share = [sum(v or 0 for i, v in enumerate(x) if i in off) / (sum(v or 0 for v in x) or 1) for x in list(curve.values())[-30:]] if two else []
+        avg = sum(share) / len(share) if share else 0
+        out = []
+        for d in sorted(days)[-400:]:
+            k = days[d] / 1000
+            x = curve.get(d)
+            part = (sum(v or 0 for i, v in enumerate(x) if i in off) / (sum(v or 0 for v in x) or 1)) if two and x else avg
+            out.append({"d": d, "k": round(k, 2), "o": round(k * part, 2) if two else None,
+                        "e": round(k * ((1 - part) * pf + part * po), 2) if two and pf else round(k * pf, 2) if pf else None})
+        return {"on": bool(c), "days": out, "curve": curve, "off": sorted(off), "two": two, "price": pf, "price_off": po, "hours": c.get("hours", ""), "sub": c.get("sub"),
+                "stop": c.get("stop"), "left": 3 - (self.d.get("calls", 0) if self.d.get("day") == dt.date.today().isoformat() else 0), "last": self.d.get("last")}
+
+    def brief(self):
+        if not cfg.get("linky"):
+            return None
+        v = self.view()["days"]
+        return v[-1] if v else {}
+
+    async def loop(self):
+        await asyncio.sleep(60)
+        wait = secrets.randbelow(5400)          # chaque maison appelle à un autre moment
+        while True:
+            c = cfg.get("linky")
+            now = dt.datetime.now()
+            if c and not c.get("stop") and (now.hour * 3600 + now.minute * 60) > 8 * 3600 + wait and str(now.date() - dt.timedelta(days=1)) not in self.d["days"] \
+                    and time.time() - self.d.get("last", 0) > 5 * 3600 and (self.d.get("day") != str(now.date()) or self.d.get("calls", 0) < 3):
+                try:
+                    if await self.fetch():
+                        v = self.view()["days"]
+                        base = [x["k"] for x in v[-31:-1]]
+                        if len(base) > 9 and alerts.on("elec") and v[-1]["k"] > 1.5 * sum(base) / len(base) and v[-1]["k"] > 3:
+                            x = v[-1]
+                            await alerts.send("Grosse consommation électrique", f"{x['k']:.1f} kWh le {x['d'][8:]}/{x['d'][5:7]}, contre {sum(base) / len(base):.1f} d'habitude.".replace(".", ",", 1), "zap")
+                except Err as e:
+                    print("Linky :", e, flush=True)
+                except Exception as e:
+                    print("Linky :", repr(e), flush=True)
+            await asyncio.sleep(600)
+
+
+elec = Elec()
 
 
 # ---------------------------------------------------------------- Mises à jour
@@ -1386,7 +1530,7 @@ async def state(request):
     if cfg.get("pc"):
         jobs["pc"] = pc.get(15)
     res = await asyncio.gather(*jobs.values(), return_exceptions=True)
-    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "films": len(media.items), "notif": bool((cfg.get("notif") or {}).get("topic")), "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
+    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "films": len(media.items), "elec": elec.brief(), "notif": bool((cfg.get("notif") or {}).get("topic")), "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
         "freebox": bool(cfg.get("fbx_token")), "hue": (cfg.get("hue") or {}).get("ip"), "tv": (cfg.get("tv") or {}).get("ip"),
         "dreame": (cfg.get("dreame") or {}).get("name"), "go2rtc": cfg.get("go2rtc"), "pc": cfg.get("pc"), "city": (cfg.get("city") or {}).get("name")}}
     for k, v in zip(jobs, res):
@@ -1395,6 +1539,50 @@ async def state(request):
         else:
             out[k] = v
     return web.json_response(out)
+
+
+@R.get("/api/elec")
+async def elec_view(request):
+    return web.json_response(elec.view())
+
+
+@R.post("/api/elec")
+async def elec_do(request):
+    b = await request.json()
+    num = lambda x: round(float(str(x).replace(",", ".")), 5) if str(x or "").strip() else None
+    if b["a"] == "connect":
+        tok = re.sub(r"^Bearer\s+", "", re.sub(r"\s+", " ", str(b["token"])).strip())
+        old, prm = cfg.get("linky") or {}, elec.prm(tok)
+        cfg["linky"] = {**{k: old[k] for k in ("price", "price_off", "hours", "sub") if k in old}, "token": tok, "prm": prm}
+        store.save()
+        try:
+            await elec.fetch()
+        except Err:
+            if cfg["linky"].get("stop"):
+                msg = cfg["linky"]["stop"]
+                cfg.pop("linky")
+                store.save()
+                raise Err(msg)
+            raise
+    elif b["a"] == "price":
+        try:
+            p = {"price": num(b.get("price")), "price_off": num(b.get("price_off")), "sub": num(b.get("sub")), "hours": str(b.get("hours") or "")[:80]}
+        except ValueError as e:
+            raise Err("Prix illisible, exemple : 0,2016") from e
+        if p["price"] and p["price"] > 2 or p["price_off"] and p["price_off"] > 2:
+            raise Err("Entre le prix d'un kWh en euros, par exemple 0,2016")
+        if p["hours"].strip() and not re.search(r"\d{1,2}[h:]\d{2}\s*-\s*\d{1,2}[h:]\d{2}", p["hours"]):
+            raise Err("Écris les heures creuses comme ceci : 22:00-06:00")
+        cfg["linky"].update(p)
+        store.save()
+    elif b["a"] == "forget":
+        cfg.pop("linky", None)
+        store.save()
+        elec.d = {**{k: v for k, v in elec.d.items() if k in ("day", "calls", "last")}, "days": {}, "curve": {}}
+        elec.write()
+    else:
+        raise Err("Action inconnue")
+    return web.json_response(elec.view())
 
 
 @R.get("/api/notif")
@@ -1784,7 +1972,7 @@ async def index(request):
 
 async def life(app):
     S["http"] = aiohttp.ClientSession()
-    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop()), asyncio.create_task(media.loop()), asyncio.create_task(alerts.loop())]
+    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop()), asyncio.create_task(media.loop()), asyncio.create_task(alerts.loop()), asyncio.create_task(elec.loop())]
     yield
     for t in tasks:
         t.cancel()
