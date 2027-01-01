@@ -9,6 +9,6 @@ services:
       - PORT=8099
     volumes:
       - ./data:/data
-      - /srv:/host/srv:ro,rslave   # facultatif : place libre sur les disques du NAS (lecture seule)
+      - /srv:/host/srv:ro,rslave   # disques du NAS en lecture seule : vidéothèque et place libre
     security_opt:
       - no-new-privileges:true

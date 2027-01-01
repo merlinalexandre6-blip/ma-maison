@@ -1,5 +1,6 @@
 """Ma Maison : serveur local qui parle à la Freebox, Philips Hue, TV Samsung et go2rtc."""
-import asyncio, base64, collections, hashlib, hmac, io, json, os, re, secrets, shutil, socket, time, zipfile
+import asyncio, base64, collections, hashlib, hmac, io, json, os, re, secrets, shutil, signal, socket, time, zipfile
+from html import escape, unescape
 from pathlib import Path
 from urllib.parse import quote
 import aiohttp
@@ -683,6 +684,371 @@ class PC:
 pc = PC()
 
 
+# ---------------------------------------------------------------- Vidéothèque locale
+MROOT = Path(os.environ.get("MEDIA_ROOT", "/host/srv"))
+MDIR = DATA / "media"
+VIDEO = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".mpg", ".mpeg", ".wmv", ".flv"}
+JUNK = re.compile(r"(?i)[\s.\-_\[(]+(2160p|1080[pi]|720p|480p|4k|uhd|x26[45]|h\.?26[45]|hevc|avc|blu-?ray|bdrip|brrip|web-?(dl|rip)?|hdtv|dvdrip|hdrip|remux|multi|vff|vfq|vf2|vfi|vostfr|truefrench|french|subfrench|hdr(10)?|10bits?|dts|ac3|aac|ddp?5|proper|repack|hdlight)\b.*$")
+EP = re.compile(r"(?i)\bS(\d{1,2})[ ._-]?E(\d{1,3})\b|\b(\d{1,2})x(\d{2,3})\b")
+
+
+def nice_title(raw):
+    t = JUNK.sub("", " " + raw)
+    y = re.search(r"[\s.(\[]((?:19|20)\d\d)(?=[\s.)\]]|$)", t)
+    if y and y.start() > 1:
+        t = t[:y.start()]
+    return re.sub(r"\s+", " ", re.sub(r"[._]+", " ", t)).strip(" -([") or raw, int(y[1]) if y and y.start() > 1 else None
+
+
+async def run(*args, timeout=60):
+    pr = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(pr.communicate(), timeout)
+        return pr.returncode, out
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        pr.kill()
+        raise
+
+
+class Media:
+    def __init__(self):
+        self.items, self.ses, self.subs = {}, {}, {}
+        self.scanning, self.todo = False, 0
+        self.key = secrets.token_bytes(32)
+        self.pfile = MDIR / "progress.json"
+        try:
+            self.prog = json.loads(self.pfile.read_text())
+        except (OSError, ValueError):
+            self.prog = {}
+
+    def ready(self):
+        return bool(shutil.which("ffmpeg")) and MROOT.is_dir()
+
+    def safe(self, rel):
+        p = (MROOT / str(rel).lstrip("/")).resolve()
+        if p != MROOT.resolve() and MROOT.resolve() not in p.parents:
+            raise Err("Dossier interdit")
+        return p
+
+    def walk(self, folders):
+        out = {}
+        for rel in folders:
+            top = self.safe(rel)
+            for d, dirs, files in os.walk(top):
+                dirs[:] = [x for x in dirs if not x.startswith((".", "#", "@", "lost+found", "$"))]
+                low = {f.lower(): f for f in files}
+                for f in files:
+                    stem, ext = os.path.splitext(f)
+                    if ext.lower() not in VIDEO or f.startswith(".") or re.search(r"(?i)\b(sample|trailer|bande-annonce)\b", stem):
+                        continue
+                    path = os.path.join(d, f)
+                    try:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    it = {"path": path, "size": st.st_size, "added": int(st.st_mtime)}
+                    e = EP.search(stem)
+                    if e:
+                        it["s"], it["e"] = int(e[1] or e[3]), int(e[2] or e[4])
+                        show = nice_title(stem[:e.start()])[0] if stem[:e.start()].strip(" ._-") else ""
+                        parent = Path(d)
+                        if re.match(r"(?i)^(saison|season|s)[ ._-]*\d+", parent.name):
+                            parent = parent.parent
+                        if not show or parent != top:
+                            show = nice_title(parent.name)[0] if parent != top else show or parent.name
+                        rest = nice_title(stem[e.end():])[0] if stem[e.end():].strip(" ._-") else ""
+                        it["show"], it["title"] = show, rest if not JUNK.match(" " + rest) else ""
+                    else:
+                        it["title"], it["year"] = nice_title(stem)
+                    it["art"] = next((os.path.join(d, low[n]) for n in (stem.lower() + ".jpg", stem.lower() + "-poster.jpg", "poster.jpg", "folder.jpg", "cover.jpg") if n in low), None)
+                    it["srt"] = [os.path.join(d, x) for x in files if x.lower().endswith((".srt", ".vtt")) and x.startswith(stem)]
+                    out[hashlib.sha1(path.encode("utf-8", "surrogateescape")).hexdigest()[:16]] = it
+        return out
+
+    async def scan(self):
+        if self.scanning or not cfg.get("media") or not self.ready():
+            return
+        self.scanning = True
+        try:
+            new = await asyncio.to_thread(self.walk, cfg["media"])
+            for i, it in new.items():
+                if i in self.items:
+                    it["info"] = self.items[i].get("info")
+            self.items = new
+            (MDIR / "thumb").mkdir(parents=True, exist_ok=True)
+            todo = [i for i in new if not (MDIR / "thumb" / (i + ".jpg")).exists()]
+            self.todo = len(todo)
+            for i in todo:      # une vignette à la fois et en priorité basse : le NAS reste disponible
+                try:
+                    dur = (await self.probe(i))["duration"]
+                    out = MDIR / "thumb" / (i + ".jpg")
+                    await run("nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-ss", str(max(1, dur * .15) if dur > 8 else 0),
+                              "-i", new[i]["path"], "-map", "0:V:0", "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", "-y", str(out))
+                except (Err, asyncio.TimeoutError, OSError):
+                    pass
+                self.todo -= 1
+        finally:
+            self.scanning, self.todo = False, 0
+
+    def get(self, i):
+        it = self.items.get(str(i))
+        if not it:
+            raise Err("Vidéo introuvable")
+        return it
+
+    async def probe(self, i):
+        it = self.get(i)
+        if it.get("info"):
+            return it["info"]
+        try:
+            code, out = await run("ffprobe", "-v", "error", "-show_entries", "format=duration,format_name:stream=index,codec_type,codec_name,pix_fmt,width,height,channels:stream_tags=language,title:stream_disposition=attached_pic,default,forced",
+                                  "-of", "json", it["path"], timeout=40)
+            d = json.loads(out or b"{}")
+        except (asyncio.TimeoutError, ValueError) as e:
+            raise Err("Vidéo illisible") from e
+        st = d.get("streams") or []
+        v = next((x for x in st if x["codec_type"] == "video" and not x.get("disposition", {}).get("attached_pic")), None)
+        if code or not v:
+            raise Err("Vidéo illisible")
+        tag = lambda x: {"lang": (x.get("tags") or {}).get("language", ""), "title": (x.get("tags") or {}).get("title", "")}
+        subs = [{"n": str(x["index"]), **tag(x), "forced": bool(x.get("disposition", {}).get("forced"))} for x in st
+                if x["codec_type"] == "subtitle" and x.get("codec_name") in ("subrip", "ass", "ssa", "webvtt", "mov_text", "text")]
+        subs += [{"n": f"x{k}", "lang": "", "title": Path(p).name[len(Path(it["path"]).stem):].strip(".") or "Fichier"} for k, p in enumerate(it["srt"])]
+        it["info"] = {"duration": float(d.get("format", {}).get("duration") or 0), "format": d.get("format", {}).get("format_name", ""),
+                      "v": {"i": v["index"], "codec": v.get("codec_name"), "pix": v.get("pix_fmt") or "", "w": v.get("width"), "h": v.get("height")},
+                      "audio": [{"i": x["index"], "codec": x.get("codec_name"), "ch": x.get("channels"), **tag(x)} for x in st if x["codec_type"] == "audio"], "subs": subs}
+        return it["info"]
+
+    def listing(self):
+        films, shows = [], {}
+        for i, it in self.items.items():
+            p = self.prog.get(i) or {}
+            x = {"id": i, "title": it["title"], "added": it["added"], "pos": p.get("pos", 0), "dur": p.get("dur") or (it.get("info") or {}).get("duration") or 0, "seen": p.get("seen", False), "at": p.get("at", 0)}
+            if "show" in it:
+                x.update(s=it["s"], e=it["e"])
+                shows.setdefault(it["show"].lower(), {"name": it["show"], "eps": []})["eps"].append(x)
+            else:
+                films.append({**x, "year": it.get("year")})
+        for v in shows.values():
+            v["eps"].sort(key=lambda x: (x["s"], x["e"]))
+        return {"films": sorted(films, key=lambda x: x["title"].lower()), "shows": sorted(shows.values(), key=lambda x: x["name"].lower()),
+                "scanning": self.scanning, "todo": self.todo, "ready": self.ready(), "folders": cfg.get("media") or [], "tv": bool(cfg.get("tv"))}
+
+    def save(self, i, pos, dur):
+        self.get(i)
+        pos, dur = max(0.0, float(pos)), max(0.0, float(dur))
+        seen = dur > 0 and pos > dur * .93
+        self.prog[i] = {"pos": 0 if seen else round(pos), "dur": round(dur), "seen": seen or bool((self.prog.get(i) or {}).get("seen") and pos < 60), "at": int(time.time())}
+        self.store()
+
+    def store(self):
+        MDIR.mkdir(parents=True, exist_ok=True)
+        tmp = self.pfile.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.prog))
+        os.replace(tmp, self.pfile)
+
+    async def stop(self, sid):
+        x = self.ses.pop(sid, None)
+        if x:
+            for sg in (signal.SIGCONT, signal.SIGKILL):
+                try:
+                    x["p"].send_signal(sg)
+                except ProcessLookupError:
+                    pass
+            await x["p"].wait()
+            shutil.rmtree(x["dir"], ignore_errors=True)
+
+    async def play(self, b):
+        """Lecture directe si l'appareil sait lire le fichier ; sinon simple changement d'emballage, et conversion en dernier recours."""
+        i, inf, it = b["id"], await self.probe(b["id"]), self.get(b["id"])
+        v, au = inf["v"], inf["audio"]
+        ai = int(b.get("audio") if b.get("audio") is not None else (au[0]["i"] if au else -1))
+        a = next((x for x in au if x["i"] == ai), None)
+        okv = v["codec"] == "h264" and v["pix"] in ("yuv420p", "yuvj420p") or v["codec"] == "hevc" and bool(b.get("hevc"))
+        common = {"info": inf, "audio": ai, "title": it["title"]}
+        if b.get("old"):
+            await self.stop(str(b["old"]))
+        if okv and "mp4" in inf["format"] and v["codec"] == "h264" and (not a or a["codec"] in ("aac", "mp3") and a is au[0]) and not b.get("force"):
+            return {**common, "mode": "direct", "url": "/api/media/file?id=" + i, "base": 0}
+        for sid in sorted(self.ses, key=lambda k: self.ses[k]["last"])[:-1]:
+            await self.stop(sid)
+        start = min(max(0.0, float(b.get("start") or 0)), max(0, inf["duration"] - 5))
+        copy = okv and not b.get("force")
+        if copy and start:      # une copie démarre sur une image clé : on prend sa position exacte pour garder les sous-titres calés
+            _, out = await run("ffprobe", "-v", "error", "-select_streams", str(v["i"]), "-show_entries", "packet=pts_time", "-of", "csv=p=0", "-read_intervals", f"{start}%+#1", it["path"], timeout=30)
+            try:
+                start = max(0.0, float(out.decode().split("\n")[0].strip(", ")))
+            except ValueError:
+                pass
+        sid = secrets.token_hex(8)
+        d = MDIR / "tmp" / sid
+        d.mkdir(parents=True)
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start:.3f}", "-i", it["path"], "-map", f"0:{v['i']}"]
+        if copy:
+            cmd += ["-c:v", "copy"] + (["-tag:v", "hvc1"] if v["codec"] == "hevc" else [])
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p", "-vf", "scale=-2:'min(720,ih)'", "-force_key_frames", "expr:gte(t,n_forced*4)"]
+        if a:
+            cmd += ["-map", f"0:{ai}"] + (["-c:a", "copy"] if a["codec"] == "aac" and copy and not start else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
+        cmd += ["-sn", "-dn", "-map_chapters", "-1", "-max_muxing_queue_size", "4096", "-f", "hls", "-hls_time", "4", "-hls_list_size", "0", "-hls_playlist_type", "event",
+                "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", str(d / "s%05d.m4s"), str(d / "index.m3u8")]
+        p = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        self.ses[sid] = {"p": p, "dir": d, "last": time.monotonic(), "pos": 0.0, "halt": False, "cut": 0}
+        for _ in range(150):
+            if (d / "index.m3u8").exists():
+                return {**common, "mode": "copie" if copy else "conversion", "sid": sid, "url": f"/api/media/hls/{sid}/index.m3u8", "base": start}
+            if p.returncode not in (None, 0):
+                break
+            await asyncio.sleep(.2)
+        await self.stop(sid)
+        raise Err("Cette vidéo ne peut pas être lue")
+
+    def throttle(self, x):
+        """Garde environ 2 minutes d'avance, et efface ce qui est déjà vu : le disque ne se remplit pas."""
+        try:
+            durs = [float(l[8:].split(",")[0]) for l in (x["dir"] / "index.m3u8").read_text().splitlines() if l.startswith("#EXTINF:")]
+        except (OSError, ValueError):
+            return
+        ahead, t = sum(durs) - x["pos"], 0.0
+        for n, d in enumerate(durs):
+            t += d
+            if t > x["pos"] - 60:
+                break
+            if n >= x["cut"]:
+                (x["dir"] / f"s{n:05d}.m4s").unlink(missing_ok=True)
+                x["cut"] = n + 1
+        if x["p"].returncode is None:
+            want = ahead > 120 if not x["halt"] else ahead > 80
+            if want != x["halt"]:
+                try:
+                    x["p"].send_signal(signal.SIGSTOP if want else signal.SIGCONT)
+                    x["halt"] = want
+                except ProcessLookupError:
+                    pass
+
+    async def loop(self):
+        shutil.rmtree(MDIR / "tmp", ignore_errors=True)
+        nxt = 0
+        while True:
+            try:
+                for sid, x in list(self.ses.items()):
+                    if time.monotonic() - x["last"] > 60:
+                        await self.stop(sid)
+                    else:
+                        self.throttle(x)
+                if time.monotonic() >= nxt and not self.scanning:
+                    nxt = time.monotonic() + 1800
+                    self.task = asyncio.create_task(self.scan())
+            except Exception as e:      # la vidéothèque ne doit jamais arrêter le reste
+                print("Vidéothèque :", repr(e), flush=True)
+            await asyncio.sleep(2)
+
+    async def sub(self, i, n, base):
+        it, out = self.get(i), MDIR / "subs" / f"{i}-{re.sub('[^0-9x]', '', n)}.vtt"
+        k = out.name
+        if not out.exists():
+            if k not in self.subs:
+                if n.startswith("x"):
+                    src = ["-i", it["srt"][int(n[1:])]]
+                    raw = Path(src[1]).read_bytes()
+                    try:
+                        raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        src = ["-sub_charenc", "CP1252"] + src
+                    mp = []
+                else:
+                    src, mp = ["-i", it["path"]], ["-map", f"0:{int(n)}"]
+                out.parent.mkdir(parents=True, exist_ok=True)
+
+                async def job():
+                    tmp = out.with_suffix(".part")
+                    try:
+                        code, _ = await run("nice", "ffmpeg", "-nostdin", "-v", "error", *src, *mp, "-f", "webvtt", "-y", str(tmp), timeout=1200)
+                        if not code:
+                            tmp.rename(out)
+                        return code
+                    except (asyncio.TimeoutError, OSError):
+                        return 1
+                self.subs[k] = asyncio.create_task(job())
+            t = self.subs[k]
+            await asyncio.wait([t], timeout=3)
+            if not t.done():
+                return None
+            self.subs.pop(k, None)
+            if t.result():
+                raise Err("Sous-titres illisibles")
+        txt = out.read_text("utf-8", "replace")
+        if not base:
+            return txt
+
+        def sec(x):
+            q = [float(y) for y in x.split(":")]
+            return sum(y * 60 ** k for k, y in enumerate(reversed(q)))
+
+        def fmt(x):
+            return f"{int(x // 3600):02d}:{int(x // 60 % 60):02d}:{x % 60:06.3f}"
+        res = ["WEBVTT"]
+        for bl in re.split(r"\n\s*\n", txt.replace("\r", ""))[1:]:
+            g = re.search(r"([\d:.]+) --> ([\d:.]+)(.*)", bl)
+            if g and sec(g[2]) > base:
+                res.append(bl[:g.start()] + f"{fmt(max(0, sec(g[1]) - base))} --> {fmt(sec(g[2]) - base)}{g[3]}" + bl[g.end():])
+        return "\n\n".join(res) + "\n"
+
+    # Envoi vers la télé : la télé lit le fichier elle-même, par une adresse signée et limitée dans le temps
+    def sign(self, i):
+        t = int(time.time()) + 43200
+        return f"{i}.{t}.{hmac.new(self.key, f'{i}.{t}'.encode(), hashlib.sha256).hexdigest()[:40]}"
+
+    def check(self, tok):
+        i, t, sg = tok.split(".")
+        if int(t) < time.time() or not hmac.compare_digest(sg, hmac.new(self.key, f"{i}.{t}".encode(), hashlib.sha256).hexdigest()[:40]):
+            raise Err("Lien expiré")
+        return self.get(i)
+
+    async def dlna(self, action, **args):
+        ip = cfg["tv"]["ip"]
+        base = f"http://{ip}:9197"
+        url = S.get("dmr")
+        try:
+            if not url or not url.startswith(base):
+                async with S["http"].get(base + "/dmr", timeout=aiohttp.ClientTimeout(total=5)) as r:
+                    x = await r.text()
+                g = re.search(r"<serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>.*?<controlURL>([^<]+)</controlURL>", x, re.S)
+                if not g:
+                    raise Err("La télé n'accepte pas la lecture à distance")
+                url = S["dmr"] = base + "/" + unescape(g[1]).lstrip("/")
+            body = "".join(f"<{k}>{escape(str(v))}</{k}>" for k, v in {"InstanceID": 0, **args}.items())
+            async with S["http"].post(url, data=f'<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">{body}</u:{action}></s:Body></s:Envelope>'.encode(),
+                                      headers={"Content-Type": 'text/xml; charset="utf-8"', "SOAPACTION": f'"urn:schemas-upnp-org:service:AVTransport:1#{action}"'}, timeout=aiohttp.ClientTimeout(total=12)) as r:
+                t = await r.text()
+                if r.status != 200:
+                    g = re.search(r"<errorDescription>([^<]*)", t)
+                    raise Err("La télé a refusé la vidéo" + (f" ({g[1][:80]})" if g else ""))
+                return t
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            raise Err("La télé ne répond pas. Est-elle allumée ?") from e
+
+    async def cast(self, i, start, host):
+        it = self.get(i)
+        ext = Path(it["path"]).suffix.lower()
+        mime = {".mkv": "video/x-matroska", ".mp4": "video/mp4", ".m4v": "video/mp4", ".avi": "video/x-msvideo", ".ts": "video/mp2t", ".m2ts": "video/mp2t"}.get(ext, "video/mpeg")
+        url = f"http://{host}/m/{self.sign(i)}/video{ext}"
+        meta = (f'<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1">'
+                f'<dc:title>{escape(it["title"] or it.get("show", "Vidéo"))}</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:{mime}:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000" size="{it["size"]}">{escape(url)}</res></item></DIDL-Lite>')
+        try:
+            await self.dlna("Stop")
+        except Err:
+            pass
+        await self.dlna("SetAVTransportURI", CurrentURI=url, CurrentURIMetaData=meta)
+        await self.dlna("Play", Speed=1)
+        if start and float(start) > 30:
+            await asyncio.sleep(4)
+            await self.dlna("Seek", Unit="REL_TIME", Target=time.strftime("%H:%M:%S", time.gmtime(float(start))))
+
+
+media = Media()
+
+
 # ---------------------------------------------------------------- Mises à jour
 def vt(v):
     if not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", str(v)):
@@ -699,7 +1065,7 @@ def install(blob):
             raise Err("Archive trop grosse")
         files = {}
         for i in names:
-            m = re.fullmatch(r"ma-maison/(server\.py|VERSION|static/[A-Za-z0-9_\-]+\.[a-z0-9]+)", i.filename)
+            m = re.fullmatch(r"ma-maison/([a-z_]+\.py|VERSION|static/[A-Za-z0-9_\-]+\.[a-z0-9]+)", i.filename)
             if m:
                 files[m[1]] = z.read(i)
         ver = files["VERSION"].decode().strip()
@@ -862,7 +1228,7 @@ async def state(request):
     if cfg.get("pc"):
         jobs["pc"] = pc.get(15)
     res = await asyncio.gather(*jobs.values(), return_exceptions=True)
-    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
+    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "films": len(media.items), "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
         "freebox": bool(cfg.get("fbx_token")), "hue": (cfg.get("hue") or {}).get("ip"), "tv": (cfg.get("tv") or {}).get("ip"),
         "dreame": (cfg.get("dreame") or {}).get("name"), "go2rtc": cfg.get("go2rtc"), "pc": cfg.get("pc"), "city": (cfg.get("city") or {}).get("name")}}
     for k, v in zip(jobs, res):
@@ -876,6 +1242,106 @@ async def state(request):
 @R.get("/api/sys")
 async def sysinfo(request):
     return web.json_response({"nas": nas.view(), "pc": {**await pc.get(2), "hist": list(pc.hist)} if cfg.get("pc") else None})
+
+
+@R.get("/api/media")
+async def media_list(request):
+    return web.json_response(media.listing())
+
+
+@R.get("/api/media/dirs")
+async def media_dirs(request):
+    if not MROOT.is_dir():
+        raise Err("Le dossier des disques n'est pas accessible")
+    p = media.safe(request.query.get("path", ""))
+
+    def ls():
+        return sorted(x.name for x in p.iterdir() if x.is_dir() and not x.name.startswith((".", "$", "@", "#")) and x.name not in ("lost+found", "ftp", "pillar", "salt"))
+    try:
+        return web.json_response({"path": str(p.relative_to(MROOT.resolve())).replace(".", "", 1) if p == MROOT.resolve() else str(p.relative_to(MROOT.resolve())), "dirs": await asyncio.to_thread(ls)})
+    except OSError as e:
+        raise Err("Dossier illisible") from e
+
+
+@R.get("/api/media/img")
+async def media_img(request):
+    it = media.get(request.query["id"])
+    f = it["art"] if request.query.get("art") and it.get("art") else MDIR / "thumb" / (request.query["id"] + ".jpg")
+    if not os.path.exists(f):
+        raise web.HTTPNotFound()
+    return web.FileResponse(f, headers={"Cache-Control": "private, max-age=86400"})
+
+
+@R.get("/api/media/file")
+async def media_file(request):
+    return web.FileResponse(media.get(request.query["id"])["path"], headers={"Content-Type": "video/mp4"})
+
+
+@R.get("/api/media/info")
+async def media_info(request):
+    it = media.get(request.query["id"])
+    return web.json_response({**await media.probe(request.query["id"]), "size": it["size"], "art": bool(it.get("art")), "file": Path(it["path"]).name})
+
+
+@R.get(r"/api/media/hls/{sid:[0-9a-f]{16}}/{f:(?:index\.m3u8|init\.mp4|s\d{5}\.m4s)}")
+async def media_hls(request):
+    x = media.ses.get(request.match_info["sid"])
+    f = x and x["dir"] / request.match_info["f"]
+    if not f or not f.exists():
+        raise web.HTTPNotFound()
+    x["last"] = time.monotonic()
+    if f.suffix == ".m3u8":
+        return web.Response(text=f.read_text().replace("#EXTM3U", "#EXTM3U\n#EXT-X-START:TIME-OFFSET=0,PRECISE=YES", 1), content_type="application/vnd.apple.mpegurl", headers={"Cache-Control": "no-store"})
+    return web.FileResponse(f, headers={"Content-Type": "video/mp4"})
+
+
+@R.get("/api/media/sub")
+async def media_sub(request):
+    t = await media.sub(request.query["id"], request.query["n"], float(request.query.get("base", 0)))
+    return web.json_response({"wait": True}, status=202) if t is None else web.Response(text=t, content_type="text/vtt")
+
+
+@R.post("/api/media")
+async def media_do(request):
+    b = await request.json()
+    a = b["a"]
+    if a == "folders":
+        cfg["media"] = sorted({str(media.safe(x).relative_to(MROOT.resolve())) for x in b["list"] if str(x).strip("/. ")})
+        store.save()
+        if not cfg["media"]:
+            media.items = {}
+        media.task = asyncio.create_task(media.scan())
+    elif a == "scan":
+        media.task = asyncio.create_task(media.scan())
+    elif a == "play":
+        if not media.ready():
+            raise Err("La vidéothèque n'est pas encore installée sur le NAS")
+        return web.json_response(await media.play(b))
+    elif a == "beat":
+        x = media.ses.get(b.get("sid") or "")
+        if x:
+            x["last"], x["pos"] = time.monotonic(), max(0.0, float(b["pos"]) - float(b.get("base") or 0))
+        media.save(b["id"], b["pos"], b["dur"])
+        return web.json_response({"ok": True, "lost": bool(b.get("sid")) and not x})
+    elif a == "stop":
+        await media.stop(str(b.get("sid") or ""))
+    elif a == "seen":
+        media.get(b["id"])
+        media.prog[b["id"]] = {"pos": 0, "dur": 0, "seen": bool(b["on"]), "at": 0}
+        media.store()
+    elif a == "cast":
+        await media.cast(b["id"], b.get("start"), request.host)
+    elif a == "castctl":
+        await media.dlna({"pause": "Pause", "play": "Play", "stop": "Stop"}[b["do"]], **({"Speed": 1} if b["do"] == "play" else {}))
+    else:
+        raise Err("Action inconnue")
+    return web.json_response({"ok": True})
+
+
+@R.route("*", r"/m/{tok}/{n}")
+async def media_signed(request):
+    it = media.check(request.match_info["tok"])
+    return web.FileResponse(it["path"], headers={"transferMode.dlna.org": "Streaming", "contentFeatures.dlna.org": "DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000", "Accept-Ranges": "bytes"})
 
 
 @R.post("/api/do")
@@ -1062,10 +1528,12 @@ async def index(request):
 
 async def life(app):
     S["http"] = aiohttp.ClientSession()
-    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop())]
+    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop()), asyncio.create_task(media.loop())]
     yield
     for t in tasks:
         t.cancel()
+    for sid in list(media.ses):
+        await media.stop(sid)
     await S["http"].close()
 
 

@@ -48,3 +48,7 @@ METTRE A JOUR
 ASPIRATEUR DREAME
    Connexion non officielle au service Dreamehome, qui peut changer sans prevenir.
    Apres plusieurs mots de passe faux, Dreame peut bloquer le compte un moment.
+
+VIDEOTHEQUE (version 2)
+   Elle demande ffmpeg et l'acces aux disques (/srv) en lecture seule : tous deux
+   sont ajoutes par "docker compose up -d --build". Ensuite : Videos > Dossiers.

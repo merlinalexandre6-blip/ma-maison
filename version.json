@@ -1,5 +1,5 @@
 {
- "version": "1.4.0",
- "notes": "Activité en direct du NAS et du PC : processeur, carte graphique, mémoire, températures, réseau et disques.",
- "sha256": "f8a86ff8d1f2295298b1186cec693848b22c2ea11ce69d0152ece4ca949d039f"
+ "version": "2.0.0",
+ "notes": "Vidéothèque locale : films et séries du NAS, reprise, sous-titres, langues et envoi sur la télé. Une commande à lancer sur le NAS, affichée dans l'onglet Vidéos.",
+ "sha256": "7fb724ec3d41586fb43137969687b0019beb4ada1a00c9df155afe0ed60e0351"
 }
