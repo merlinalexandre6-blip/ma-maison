@@ -1561,7 +1561,7 @@ try{seen=sessionStorage.getItem("seen")==="1"}catch(e){}
 addEventListener("pageshow",function(v){if(v.persisted)quit()});
 addEventListener("keydown",function(v){if(v.keyCode===10009)quit()});
 function go(){var i=new Image();i.onload=function(){try{sessionStorage.setItem("seen","1")}catch(e){}location.href=B+"/tv"};i.onerror=function(){document.getElementById("m").textContent="Le NAS ne répond pas ("+B+"). Nouvel essai…";setTimeout(go,4000)};i.src=B+"/s/icon-180.png?t="+Date.now()}
-var nav=(performance.getEntriesByType("navigation")[0]||{}).type;if(seen&&nav==="back_forward"){quit()}else go();
+var nav=(performance.getEntriesByType("navigation")[0]||{}).type;addEventListener("load",function(){setTimeout(function(){if(seen&&nav==="back_forward"){quit()}else go()},150)});
 </script></body></html>""".replace("@BASE@", base)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:

@@ -1,5 +1,5 @@
 {
- "version": "2.1.0",
- "notes": "Appli pour la télé Samsung, pilotable à la télécommande : vidéos, lampes, caméras et aspirateur.",
- "sha256": "8caa5920941461255595c15fdb610cd0426e48aee8cae38ab011c62dbe8245c3"
+ "version": "2.1.1",
+ "notes": "Appli télé : la touche Retour ferme bien l'application.",
+ "sha256": "bd6647c95a07ed8969177dd7b181876df5a25c64eefcbb0b6e053fde286aa525"
 }
