@@ -302,13 +302,29 @@ async def cams():
 
 
 # ---------------------------------------------------------------- Météo (Open-Meteo, sans compte)
+WX = os.environ.get("WEATHER_URL", "https://api.open-meteo.com").rstrip("/")
+
+
 async def weather():
     c = cfg["city"]
-    r = await req("GET", "https://api.open-meteo.com/v1/forecast", timeout=8, params={
-        "latitude": c["lat"], "longitude": c["lon"], "current": "temperature_2m,weather_code",
-        "daily": "temperature_2m_max,temperature_2m_min", "timezone": "auto", "forecast_days": 1})
-    return {"city": c["name"], "temp": r["current"]["temperature_2m"], "code": r["current"]["weather_code"],
-            "max": r["daily"]["temperature_2m_max"][0], "min": r["daily"]["temperature_2m_min"][0]}
+    # « best match » : modèles AROME et ARPEGE de Météo-France en France, puis modèles mondiaux pour la suite.
+    r = await req("GET", WX + "/v1/forecast", timeout=10, params={
+        "latitude": c["lat"], "longitude": c["lon"], "timezone": "auto", "forecast_days": 7,
+        "current": "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,wind_gusts_10m,weather_code,is_day",
+        "hourly": "temperature_2m,precipitation_probability,weather_code,is_day",
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,sunrise,sunset,uv_index_max"})
+    if "current" not in r:
+        raise Err("Météo indisponible")
+    n, h, d = r["current"], r["hourly"], r["daily"]
+    start = next((i for i, t in enumerate(h["time"]) if t[:13] > n["time"][:13]), 0)
+    hours = [{"time": h["time"][i][11:13], "temp": h["temperature_2m"][i], "rain": h["precipitation_probability"][i],
+              "code": h["weather_code"][i], "day": h["is_day"][i]} for i in range(start, min(start + 24, len(h["time"])))]
+    days = [{"date": d["time"][i], "code": d["weather_code"][i], "max": d["temperature_2m_max"][i], "min": d["temperature_2m_min"][i],
+             "rain": d["precipitation_probability_max"][i], "mm": d["precipitation_sum"][i]} for i in range(len(d["time"]))]
+    return {"city": c["name"], "temp": n["temperature_2m"], "feels": n["apparent_temperature"], "humidity": n["relative_humidity_2m"],
+            "wind": n["wind_speed_10m"], "gusts": n["wind_gusts_10m"], "code": n["weather_code"], "day": n["is_day"],
+            "max": days[0]["max"], "min": days[0]["min"], "uv": d["uv_index_max"][0], "sunrise": d["sunrise"][0][11:16],
+            "sunset": d["sunset"][0][11:16], "hours": hours, "days": days}
 
 
 # ---------------------------------------------------------------- Aspirateur Dreame (cloud Dreamehome)

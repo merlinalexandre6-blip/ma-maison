@@ -1,5 +1,5 @@
 {
- "version": "1.1.1",
- "notes": "Correction du téléchargement des mises à jour.",
- "sha256": "9c8afc3ae7f4d02e1a34ddc12582e467c422c755c036fe0d2fb1d1602d8a081a"
+ "version": "1.2.0",
+ "notes": "Météo détaillée : 24 heures, 7 jours, vent, pluie et soleil.",
+ "sha256": "0e0dc6ee63ff4aa884bb305ac6b812b77620a2439d2cadf1e97fae4d73907bdf"
 }
