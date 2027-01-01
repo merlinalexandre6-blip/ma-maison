@@ -1,5 +1,5 @@
 """Ma Maison : serveur local qui parle à la Freebox, Philips Hue, TV Samsung et go2rtc."""
-import asyncio, base64, hashlib, hmac, io, json, os, re, secrets, shutil, socket, time, zipfile
+import asyncio, base64, collections, hashlib, hmac, io, json, os, re, secrets, shutil, socket, time, zipfile
 from pathlib import Path
 from urllib.parse import quote
 import aiohttp
@@ -508,6 +508,181 @@ class Robot:
 robot = Robot()
 
 
+# ---------------------------------------------------------------- Activité du NAS (lecture de /proc et /sys)
+def rd(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except (OSError, UnicodeDecodeError):
+        return default
+
+
+class Nas:
+    def __init__(self):
+        self.prev, self.now = None, {}
+        self.hist = collections.deque(maxlen=100)       # 5 minutes, une mesure toutes les 3 secondes
+        self.cpu = next((x.split(":", 1)[1].strip() for x in rd("/proc/cpuinfo").splitlines() if x.startswith("model name")), "")
+
+    def raw(self):
+        c = [int(x) for x in rd("/proc/stat").splitlines()[0].split()[1:9]]
+        rx = tx = 0
+        for line in rd("/proc/net/dev").splitlines()[2:]:
+            n, v = line.split(":", 1)
+            if Path("/sys/class/net", n.strip(), "device").exists():
+                v = v.split()
+                rx, tx = rx + int(v[0]), tx + int(v[8])
+        d = {}
+        for line in rd("/proc/diskstats").splitlines():
+            f = line.split()
+            if re.fullmatch(r"[sv]d[a-z]+|nvme\d+n\d+|mmcblk\d+", f[2]):
+                d[f[2]] = (int(f[5]) * 512, int(f[9]) * 512, int(f[12]))
+        return {"t": time.monotonic(), "cpu": (sum(c), c[3] + c[4]), "rx": rx, "tx": tx, "disks": d}
+
+    def temps(self):
+        out = {}
+        for h in Path("/sys/class/hwmon").glob("hwmon*"):
+            v = rd(h / "temp1_input")
+            if v.lstrip("-").isdigit():
+                out.setdefault(rd(h / "name"), []).append((round(int(v) / 1000), h))
+        return out
+
+    def spaces(self):
+        out, seen = [], set()
+        for line in rd("/proc/self/mountinfo").splitlines():
+            a, b = line.split(" - ", 1)
+            path, dev = a.split()[4].replace("\\040", " "), b.split()[1]
+            if (path == str(DATA) or path.startswith("/host/srv/")) and dev.startswith("/dev/") and dev not in seen:
+                try:
+                    v = os.statvfs(path)
+                except OSError:
+                    continue
+                seen.add(dev)
+                total = v.f_blocks * v.f_frsize
+                if total:
+                    out.append({"name": "Système" if path == str(DATA) else dev[5:], "total": total, "used": total - v.f_bfree * v.f_frsize})
+        return out
+
+    def sample(self):
+        r, p = self.raw(), self.prev
+        self.prev = r
+        if not p:
+            return
+        dt = max(r["t"] - p["t"], .1)
+        mem = {k: int(v.split()[0]) * 1024 for k, v in (x.split(":", 1) for x in rd("/proc/meminfo").splitlines())}
+        busy = 100 * (1 - (r["cpu"][1] - p["cpu"][1]) / max(r["cpu"][0] - p["cpu"][0], 1))
+        t = self.temps()
+        cpu_t = next((t[n][0][0] for n in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz") if n in t), None)
+        disks = []
+        for n, (a, b, ms) in r["disks"].items():
+            q = p["disks"].get(n)
+            if q:
+                disks.append({"name": n, "model": rd(f"/sys/block/{n}/device/model"), "size": int(rd(f"/sys/block/{n}/size", "0") or 0) * 512,
+                              "read": max(0, a - q[0]) / dt, "write": max(0, b - q[1]) / dt, "busy": min(100, max(0, ms - q[2]) / dt / 10)})
+        self.now = {"on": True, "name": socket.gethostname(), "cpu_name": self.cpu, "cpu": round(max(0, min(100, busy)), 1), "cpu_temp": cpu_t,
+                    "load": " ".join(rd("/proc/loadavg").split()[:3]), "cores": os.cpu_count(), "ram_used": mem["MemTotal"] - mem.get("MemAvailable", 0),
+                    "ram_total": mem["MemTotal"], "down": max(0, r["rx"] - p["rx"]) / dt, "up": max(0, r["tx"] - p["tx"]) / dt, "disks": disks,
+                    "uptime": int(float(rd("/proc/uptime", "0").split()[0]))}
+        self.hist.append([self.now["cpu"], round(100 * self.now["ram_used"] / mem["MemTotal"], 1)])
+
+    async def loop(self):
+        while True:
+            try:
+                self.sample()
+            except (ValueError, IndexError, KeyError, OSError) as e:
+                print("Mesure du NAS :", repr(e), flush=True)
+                await asyncio.sleep(60)
+            await asyncio.sleep(3)
+
+    def view(self):
+        return {**self.now, "spaces": self.spaces(), "hist": list(self.hist)} if self.now else None
+
+
+nas = Nas()
+
+
+# ---------------------------------------------------------------- Activité du PC (LibreHardwareMonitor, serveur web sur le PC)
+def num(n):
+    """Valeur d'un capteur, en unité de base : « 12,5 KB/s » devient 12800."""
+    v = n.get("RawValue")
+    if isinstance(v, (int, float)):
+        return float(v)
+    m = re.match(r"\s*(-?[\d\s.,\u202f\xa0]+)\s*([KMG]?B/s)?", str(n.get("Value") or ""))
+    if not m:
+        return None
+    try:
+        x = float(re.sub(r"[\s\u202f\xa0]", "", m[1]).replace(",", "."))
+    except ValueError:
+        return None
+    return x * {"KB/s": 1024, "MB/s": 1024 ** 2, "GB/s": 1024 ** 3}.get(m[2], 1)
+
+
+class PC:
+    def __init__(self):
+        self.hist = collections.deque(maxlen=100)
+        self.last, self.val, self.lock = 0, None, asyncio.Lock()
+
+    async def get(self, ttl):
+        async with self.lock:
+            if time.monotonic() - self.last > ttl or not self.val:
+                try:
+                    self.val = self.parse(await req("GET", f"http://{cfg['pc']}/data.json", timeout=2))
+                    if ttl < 5:        # la courbe ne garde que les mesures rapprochées
+                        self.hist.append([self.val["cpu"] or 0, self.val["gpu"] or 0])
+                except Err:
+                    self.val = {"on": False}
+                    self.hist.clear()
+                self.last = time.monotonic()
+        return self.val
+
+    @staticmethod
+    def parse(tree):
+        if not isinstance(tree, dict) or "Children" not in tree:
+            raise Err("Réponse inattendue du PC")
+        sens = []
+
+        def walk(n, path):
+            if n.get("SensorId"):
+                v = num(n)
+                if v is not None:
+                    sens.append((n["SensorId"].lower(), str(n.get("Type", "")), str(n.get("Text", "")), v, path[-2] if len(path) > 1 else ""))
+            for c in n.get("Children") or []:
+                walk(c, path + [str(n.get("Text", ""))])
+        walk(tree, [])
+
+        def find(idp, typ, *names, first=False):
+            pool = [x for x in sens if re.search(idp, x[0]) and x[1] == typ]
+            for n in names:
+                for x in pool:
+                    if n.lower() == x[2].lower():
+                        return x[3]
+            return pool[0][3] if first and pool else None
+        cpu = r"^/(amdcpu|intelcpu)/"
+        gpu = next((g for g in (r"^/gpu-nvidia/", r"^/gpu-amd/", r"^/gpu-intel") if any(re.search(g, x[0]) for x in sens)), r"^/gpu")
+        name = lambda p: next((x[4] for x in sens if re.search(p, x[0])), None)
+        rate = lambda n: sum(x[3] for x in sens if x[0].startswith("/nic/") and x[1] == "Throughput" and x[2] == n)
+        used, free = find(r"ram|memory", "Data", "Memory Used"), find(r"ram|memory", "Data", "Memory Available")
+        disks = {}
+        for i, typ, txt, v, hw in sens:
+            m = re.match(r"^/(nvme|ssd|hdd|storage|ata)[^/]*/[^/]+", i)
+            if m:
+                d = disks.setdefault(m[0], {"name": hw})
+                if typ == "Load" and txt == "Used Space":
+                    d["used"] = v
+                elif typ == "Temperature" and "temp" not in d:
+                    d["temp"] = round(v)
+        return {"on": True, "name": str((tree["Children"] or [{}])[0].get("Text", "PC")), "cpu_name": name(cpu), "gpu_name": name(gpu),
+                "cpu": find(cpu, "Load", "CPU Total"), "cpu_temp": find(cpu, "Temperature", "Core (Tctl/Tdie)", "CPU Package", "Core (Tctl)", first=True),
+                "cpu_power": find(cpu, "Power", "Package", "CPU Package"), "gpu": find(gpu, "Load", "GPU Core"),
+                "gpu_temp": find(gpu, "Temperature", "GPU Core", first=True), "gpu_hot": find(gpu, "Temperature", "GPU Hot Spot"),
+                "gpu_power": find(gpu, "Power", "GPU Package", first=True), "gpu_clock": find(gpu, "Clock", "GPU Core"),
+                "vram_used": find(gpu, "SmallData", "GPU Memory Used"), "vram_total": find(gpu, "SmallData", "GPU Memory Total"),
+                "ram_used": used * 1024 ** 3 if used is not None else None, "ram_total": (used + free) * 1024 ** 3 if used is not None and free is not None else None,
+                "down": rate("Download Speed"), "up": rate("Upload Speed"), "disks": list(disks.values()),
+                "fans": [{"name": x[2], "rpm": round(x[3])} for x in sens if x[1] == "Fan" and x[3] > 0]}
+
+
+pc = PC()
+
+
 # ---------------------------------------------------------------- Mises à jour
 def vt(v):
     if not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", str(v)):
@@ -684,16 +859,23 @@ async def state(request):
         jobs["robot"] = cached("robot", 8 if "robot" in request.query else 45, robot.state)
     if cfg.get("city"):
         jobs["weather"] = cached("weather", 900, weather)
+    if cfg.get("pc"):
+        jobs["pc"] = pc.get(15)
     res = await asyncio.gather(*jobs.values(), return_exceptions=True)
-    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "auto_update": cfg.get("auto_update", True), "setup": {
+    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
         "freebox": bool(cfg.get("fbx_token")), "hue": (cfg.get("hue") or {}).get("ip"), "tv": (cfg.get("tv") or {}).get("ip"),
-        "dreame": (cfg.get("dreame") or {}).get("name"), "go2rtc": cfg.get("go2rtc"), "city": (cfg.get("city") or {}).get("name")}}
+        "dreame": (cfg.get("dreame") or {}).get("name"), "go2rtc": cfg.get("go2rtc"), "pc": cfg.get("pc"), "city": (cfg.get("city") or {}).get("name")}}
     for k, v in zip(jobs, res):
         if isinstance(v, Exception):
             out["errors"][k] = str(v) if isinstance(v, Err) else "Réponse inattendue"
         else:
             out[k] = v
     return web.json_response(out)
+
+
+@R.get("/api/sys")
+async def sysinfo(request):
+    return web.json_response({"nas": nas.view(), "pc": {**await pc.get(2), "hist": list(pc.hist)} if cfg.get("pc") else None})
 
 
 @R.post("/api/do")
@@ -764,6 +946,16 @@ async def setup(request):
         await tv.info()
         await tv.connect(wait=30)
         store.save()
+    elif w == "pc":
+        h = check_host(b["ip"])
+        h = h if ":" in h else h + ":8085"
+        try:
+            pc.parse(await req("GET", f"http://{h}/data.json", timeout=4))
+        except Err as e:
+            raise Err("Le PC ne répond pas. Vérifie que LibreHardwareMonitor tourne avec « Remote Web Server > Run », et la règle du pare-feu.") from e
+        cfg["pc"] = h
+        pc.val = None
+        store.save()
     elif w == "dreame":
         await robot.login(str(b["user"]).strip(), str(b["password"]))
         robot.full = 0
@@ -784,7 +976,7 @@ async def setup(request):
         cfg["city"] = {"name": c["name"], "lat": c["latitude"], "lon": c["longitude"]}
         store.save()
     elif w == "forget":
-        for k in {"freebox": ["fbx_token"], "hue": ["hue"], "tv": ["tv"], "go2rtc": ["go2rtc"], "city": ["city"], "dreame": ["dreame"]}[b["name"]]:
+        for k in {"freebox": ["fbx_token"], "hue": ["hue"], "tv": ["tv"], "go2rtc": ["go2rtc"], "city": ["city"], "dreame": ["dreame"], "pc": ["pc"]}[b["name"]]:
             cfg.pop(k, None)
         fbx.token = None
         robot.key, robot.full, robot.vals = None, 0, {}
@@ -870,9 +1062,10 @@ async def index(request):
 
 async def life(app):
     S["http"] = aiohttp.ClientSession()
-    task = asyncio.create_task(update_loop())
+    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop())]
     yield
-    task.cancel()
+    for t in tasks:
+        t.cancel()
     await S["http"].close()
 
 

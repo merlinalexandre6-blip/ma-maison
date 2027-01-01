@@ -1,5 +1,5 @@
 {
- "version": "1.3.0",
- "notes": "Lumières : roue de couleurs, températures de blanc, ambiances par pièce et scènes Hue.",
- "sha256": "e93cf460972939f780852e3c391b161bddb19237f0d1cfec25def7a3a157deff"
+ "version": "1.4.0",
+ "notes": "Activité en direct du NAS et du PC : processeur, carte graphique, mémoire, températures, réseau et disques.",
+ "sha256": "f8a86ff8d1f2295298b1186cec693848b22c2ea11ce69d0152ece4ca949d039f"
 }
