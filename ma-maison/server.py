@@ -1054,10 +1054,110 @@ class Media:
 media = Media()
 
 
+# ---------------------------------------------------------------- Présence (téléphones vus par la Freebox)
+class Home:
+    """Arrivée : dès que le téléphone est vu. Départ : seulement après un délai, car un téléphone en veille quitte parfois le Wi-Fi."""
+
+    def __init__(self):
+        self.seen, self.start = {}, time.time()
+
+    def conf(self):
+        return cfg.get("home") or {}
+
+    def view(self):
+        st, c = cfg.get("home_state") or {}, self.conf()
+        if not c.get("people"):
+            return None
+        return {"people": [{"name": p["name"], "home": bool((st.get(p["name"]) or {}).get("home")), "since": (st.get(p["name"]) or {}).get("since")} for p in c["people"]]}
+
+    @staticmethod
+    def dark(w):
+        now = time.strftime("%H:%M")
+        return now >= w["sunset"] or now < w["sunrise"] if w else now >= "17:30" or now < "08:00"
+
+    async def step(self):
+        c = self.conf()
+        active = {h["id"] for h in await cached("hosts", 20, fbx.hosts) if h["active"]}
+        st, now, delay = cfg.setdefault("home_state", {}), time.time(), 60 * int(c.get("delay", 15))
+        names = [p["name"] for p in c["people"]]
+        for n in [n for n in st if n not in names]:
+            del st[n]
+        before = any(st.get(n, {}).get("home") for n in names)
+        known = all(n in st for n in names)
+        moved = []
+        for p in c["people"]:
+            x = st.get(p["name"])
+            if active & set(p["ids"]):
+                self.seen[p["name"]] = now
+                if not x or not x["home"]:
+                    st[p["name"]] = {"home": True, "since": round(now)}
+                    moved.append((p["name"], True)) if x else None
+            elif not x:
+                st[p["name"]] = {"home": False, "since": round(now)}
+            elif x["home"] and now - self.seen.get(p["name"], self.start) > delay:
+                last = len([n for n in names if st[n]["home"]]) == 1
+                if last and cfg.get("tv") and (await cached("tv", 20, tv.info)).get("on"):
+                    continue            # télé allumée : il y a sûrement quelqu'un
+                st[p["name"]] = {"home": False, "since": round(self.seen.get(p["name"], now - delay))}
+                moved.append((p["name"], False))
+        if not moved:
+            if not known:
+                store.save()
+            return
+        store.save()
+        after = any(st[n]["home"] for n in names)
+        done = []
+        if before and not after:
+            if c.get("off", True) and cfg.get("hue"):
+                await self.safe(hue_req("PUT", f"/{cfg['hue']['user']}/groups/0/action", {"on": False}))
+                done.append("lampes éteintes")
+            today = time.strftime("%Y-%m-%d")
+            if c.get("robot") and (cfg.get("dreame") or {}).get("did") and 9 <= time.localtime().tm_hour < 19 and c.get("ran") != today:
+                r = await self.safe(robot.state())
+                if r and (r.get("battery") or 0) >= 50 and r.get("state") in (2, 6, 13) and await self.safe(robot.do({"do": "start"}), True):
+                    c["ran"] = today
+                    done.append("aspirateur lancé")
+        if after and not before and c.get("on", True) and c.get("room") and cfg.get("hue"):
+            w = await self.safe(cached("weather", 900, weather)) if cfg.get("city") else None
+            if self.dark(w):
+                await self.safe(hue_req("PUT", f"/{cfg['hue']['user']}/groups/{int(c['room'])}/action", {"on": True}))
+                done.append("lumière allumée")
+        cache.pop("hue", None)
+        store.save()
+        if alerts.on("home"):
+            for n, here in moved:
+                await self.safe(alerts.send(f"{n} est à la maison" if here else f"{n} est parti", (", ".join(done).capitalize() + ".") if done else ("Bienvenue !" if here else "La maison est vide." if not after else "Il reste quelqu'un."), "house" if here else "wave"))
+
+    @staticmethod
+    async def safe(job, flag=False):
+        try:
+            x = await job
+            return True if flag else x
+        except Err as e:
+            print("Présence :", e, flush=True)
+
+    async def loop(self):
+        every = float(os.environ.get("HOME_EVERY", "30"))
+        while True:
+            await asyncio.sleep(every)
+            if cfg.get("fbx_token") and self.conf().get("people"):
+                try:
+                    await self.step()
+                except Err:
+                    self.start = time.time()        # box injoignable : on n'en déduit aucun départ
+                    self.seen = {}
+                except Exception as e:
+                    print("Présence :", repr(e), flush=True)
+
+
+home = Home()
+
+
 # ---------------------------------------------------------------- Notifications (ntfy)
 NTFY = os.environ.get("NTFY_URL", "https://ntfy.sh").rstrip("/")
 ALERTS = {"device": "Appareil inconnu sur le Wi-Fi", "robot": "Aspirateur : problème ou nettoyage fini", "disk": "Disque du NAS presque plein",
-          "heat": "NAS trop chaud", "camera": "Caméra qui ne répond plus", "elec": "Grosse consommation électrique la veille", "update": "Ma Maison mise à jour"}
+          "heat": "NAS trop chaud", "camera": "Caméra qui ne répond plus", "elec": "Grosse consommation électrique la veille", "update": "Ma Maison mise à jour", "home": "Arrivées et départs"}
+QUIET = {"home"}        # coupées tant qu'on ne les demande pas
 CLEANING = {1, 7, 9, 10, 11, 12, 20, 25, 27, 28, 37, 38, 97}
 
 
@@ -1074,7 +1174,7 @@ class Alerts:
 
     def on(self, k):
         n = cfg.get("notif") or {}
-        return bool(n.get("topic")) and n.get("on", {}).get(k, True)
+        return bool(n.get("topic")) and n.get("on", {}).get(k, k not in QUIET)
 
     async def send(self, title, text, tag="house", urgent=False, force=False):
         n = cfg["notif"]
@@ -1189,7 +1289,7 @@ class Alerts:
 
     def view(self):
         n = cfg.get("notif") or {}
-        return {"topic": n.get("topic"), "night": n.get("night", True), "list": [{"key": k, "label": v, "on": n.get("on", {}).get(k, True)} for k, v in ALERTS.items()]}
+        return {"topic": n.get("topic"), "night": n.get("night", True), "list": [{"key": k, "label": v, "on": n.get("on", {}).get(k, k not in QUIET)} for k, v in ALERTS.items()]}
 
 
 alerts = Alerts()
@@ -1530,7 +1630,7 @@ async def state(request):
     if cfg.get("pc"):
         jobs["pc"] = pc.get(15)
     res = await asyncio.gather(*jobs.values(), return_exceptions=True)
-    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "films": len(media.items), "elec": elec.brief(), "notif": bool((cfg.get("notif") or {}).get("topic")), "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
+    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "films": len(media.items), "elec": elec.brief(), "home": home.view(), "notif": bool((cfg.get("notif") or {}).get("topic")), "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
         "freebox": bool(cfg.get("fbx_token")), "hue": (cfg.get("hue") or {}).get("ip"), "tv": (cfg.get("tv") or {}).get("ip"),
         "dreame": (cfg.get("dreame") or {}).get("name"), "go2rtc": cfg.get("go2rtc"), "pc": cfg.get("pc"), "city": (cfg.get("city") or {}).get("name")}}
     for k, v in zip(jobs, res):
@@ -1539,6 +1639,35 @@ async def state(request):
         else:
             out[k] = v
     return web.json_response(out)
+
+
+@R.get("/api/home")
+async def home_view(request):
+    c = home.conf()
+    hosts = await cached("hosts", 10, fbx.hosts) if cfg.get("fbx_token") else []
+    rooms = (await cached("hue", 10, hue_state))["rooms"] if cfg.get("hue") else []
+    return web.json_response({"people": c.get("people", []), "off": c.get("off", True), "on": c.get("on", True), "room": c.get("room"), "robot": bool(c.get("robot")), "delay": c.get("delay", 15),
+                              "rooms": [{"id": x["id"], "name": x["name"]} for x in rooms], "has_robot": bool((cfg.get("dreame") or {}).get("did")), "box": bool(cfg.get("fbx_token")),
+                              "hosts": [{"id": h["id"], "name": h["name"], "ip": h["ipv4"], "vendor": h["vendor"], "active": h["active"], "me": h["ipv4"] == request.remote, "phone": h["type"] == "smartphone",
+                                         "private": bool(int((h["mac"] or "00")[:2], 16) & 2)} for h in hosts]})
+
+
+@R.post("/api/home")
+async def home_do(request):
+    b = await request.json()
+    people = []
+    for p in b["people"][:10]:
+        n = re.sub(r"\s+", " ", str(p["name"])).strip()[:30]
+        if not n or not p["ids"] or n in [x["name"] for x in people]:
+            raise Err("Chaque personne a besoin d'un prénom différent et d'un téléphone")
+        people.append({"name": n, "ids": [str(x)[:60] for x in p["ids"][:5]]})
+    cfg["home"] = {**home.conf(), "people": people, "off": bool(b["off"]), "on": bool(b["on"]), "robot": bool(b["robot"]), "room": str(int(b["room"])) if b.get("room") else None,
+                   "delay": min(60, max(5, int(b["delay"])))}
+    store.save()
+    home.start = time.time()
+    if people and cfg.get("fbx_token"):
+        await home.step()
+    return web.json_response({"ok": True})
 
 
 @R.get("/api/elec")
@@ -1972,7 +2101,7 @@ async def index(request):
 
 async def life(app):
     S["http"] = aiohttp.ClientSession()
-    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop()), asyncio.create_task(media.loop()), asyncio.create_task(alerts.loop()), asyncio.create_task(elec.loop())]
+    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop()), asyncio.create_task(media.loop()), asyncio.create_task(alerts.loop()), asyncio.create_task(elec.loop()), asyncio.create_task(home.loop())]
     yield
     for t in tasks:
         t.cancel()

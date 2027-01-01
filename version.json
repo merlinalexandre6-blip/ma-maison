@@ -1,5 +1,5 @@
 {
- "version": "2.5.0",
- "notes": "Électricité : consommation du Linky par jour, demi-heure et mois, avec le coût et une alerte en cas de grosse consommation.",
- "sha256": "c8461e11204dd77c286f79b3227935342eec9af041a888b7a08d127f694e0d24"
+ "version": "2.6.0",
+ "notes": "Présence : départ et retour automatiques. Télé : écran d'accueil avec l'heure, la météo et la caméra.",
+ "sha256": "df51a91714335c47f9f320fbaf8798623ca8123bde83af34df282cf1a09639a9"
 }
