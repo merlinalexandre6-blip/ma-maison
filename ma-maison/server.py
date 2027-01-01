@@ -1256,6 +1256,17 @@ async def state(request):
     return web.json_response(out)
 
 
+@R.post("/api/refresh")
+async def refresh(request):
+    """Oublie les valeurs gardées en mémoire : la prochaine lecture interroge vraiment les appareils."""
+    b = await request.json()
+    cache.clear()
+    robot.full, pc.last = 0, 0
+    if b.get("media") and cfg.get("media"):
+        media.task = asyncio.create_task(media.scan())
+    return web.json_response({"version": VERSION})
+
+
 @R.get("/api/sys")
 async def sysinfo(request):
     return web.json_response({"nas": nas.view(), "pc": {**await pc.get(2), "hist": list(pc.hist)} if cfg.get("pc") else None})
