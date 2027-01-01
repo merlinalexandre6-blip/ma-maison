@@ -1,5 +1,5 @@
 {
- "version": "2.6.0",
- "notes": "Présence : départ et retour automatiques. Télé : écran d'accueil avec l'heure, la météo et la caméra.",
- "sha256": "df51a91714335c47f9f320fbaf8798623ca8123bde83af34df282cf1a09639a9"
+ "version": "2.7.0",
+ "notes": "Mode film : les lampes baissent pendant les vidéos sur la télé. Réveil en douceur : la lumière monte avant ton heure.",
+ "sha256": "3c5b20f0b9d1ed4720c4884ea4ef1b304e57e4e48a6a4a1e006bb5a1da0fa916"
 }

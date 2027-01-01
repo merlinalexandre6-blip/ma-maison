@@ -1153,6 +1153,204 @@ class Home:
 home = Home()
 
 
+# ---------------------------------------------------------------- Mode film et réveil en douceur
+async def hue_put(path, body):
+    await hue_req("PUT", f"/{cfg['hue']['user']}/{path}", body)
+    cache.pop("hue", None)
+
+
+class Film:
+    """Baisse les lampes allumées de la pièce pendant le film, et remet exactement les mêmes réglages ensuite."""
+
+    def __init__(self):
+        self.state, self.last, self.saved, self.put = "stop", 0, {}, {}
+        self.lock, self.cast = asyncio.Lock(), False
+
+    def conf(self):
+        return {"on": False, "room": None, "level": 10, "night": True, "pause": True, **(cfg.get("film") or {})}
+
+    async def lights(self):
+        h = await hue_state()
+        ids = next((x["lights"] for x in h["rooms"] if x["id"] == str(self.conf()["room"])), [])
+        return {x["id"]: x for x in h["lights"] if x["id"] in ids and x["reachable"]}
+
+    async def dim(self):
+        lv = self.conf()["level"]
+        for i, l in (await self.lights()).items():
+            if i in self.put or not l["on"]:
+                continue
+            self.saved[i] = l
+            if lv and l["bri"] is not None:
+                b = max(1, min(l["bri"], round(lv * 2.54)))
+                self.put[i] = {"on": True, "bri": b}
+            else:
+                self.put[i] = {"on": False}
+            await hue_put(f"lights/{i}/state", {**self.put[i], "transitiontime": 20})
+
+    async def back(self):
+        now = await self.lights()
+        for i, l in list(self.saved.items()):
+            n, p = now.get(i), self.put.get(i, {})
+            if n and n["on"] == p.get("on") and (not p.get("bri") or abs((n["bri"] or 0) - p["bri"]) <= 4):      # changée à la main entre-temps : on n'y touche pas
+                b = {"on": True, "transitiontime": 20}
+                if l["bri"] is not None:
+                    b["bri"] = l["bri"]
+                if l["mode"] == "xy" and l["xy"]:
+                    b["xy"] = l["xy"]
+                elif l["mode"] == "ct" and l["ct"]:
+                    b["ct"] = l["ct"]
+                await hue_put(f"lights/{i}/state", b)
+        self.saved, self.put = {}, {}
+
+    async def set(self, state, test=False):
+        c = self.conf()
+        self.last = time.monotonic()
+        if not cfg.get("hue") or not c["room"] or not (c["on"] or test):
+            return
+        async with self.lock:
+            if state == self.state:
+                return
+            old, self.state = self.state, state
+            if state == "play":
+                if old == "stop" and c["night"] and not test and not Home.dark(await Home.safe(cached("weather", 900, weather)) if cfg.get("city") else None):
+                    self.state = "jour"         # en plein jour, on laisse les lampes tranquilles jusqu'à la fin
+                    return
+                await self.dim()
+            elif state == "stop" or c["pause"]:
+                await self.back()
+
+    async def beat(self, state):
+        self.last = time.monotonic()
+        if self.state == "jour":
+            if state == "stop":
+                self.state = "stop"
+            return
+        await self.set(state)
+
+    async def loop(self):
+        while True:
+            await asyncio.sleep(5)
+            try:
+                if self.cast and time.monotonic() - self.last > 8:
+                    g = re.search(r"<CurrentTransportState>([A-Z_]+)", await media.dlna("GetTransportInfo"))
+                    t = g[1] if g else "STOPPED"
+                    if t in ("STOPPED", "NO_MEDIA_PRESENT"):
+                        self.cast = False
+                    await self.beat("play" if t in ("PLAYING", "TRANSITIONING") else "pause" if "PAUSED" in t else "stop")
+                elif self.state != "stop" and time.monotonic() - self.last > 45:     # appli fermée ou télé éteinte en plein film
+                    self.cast = False
+                    await self.beat("stop")
+            except Err:
+                if self.cast and time.monotonic() - self.last > 45:
+                    self.cast = False
+            except Exception as e:
+                print("Mode film :", repr(e), flush=True)
+
+
+film = Film()
+
+
+class Wake:
+    """Lumière qui monte peu à peu avant l'heure choisie."""
+
+    def __init__(self):
+        self.lit, self.trial = {}, None
+
+    def list(self):
+        return cfg.get("wake") or []
+
+    def next(self, a, now=None):
+        now = now or dt.datetime.now()
+        h, m = map(int, a["time"].split(":"))
+        for k in range(8):
+            d = now.date() + dt.timedelta(days=k)
+            t = dt.datetime.combine(d, dt.time(h, m))
+            if t > now and d.weekday() in a["days"] and str(d) != a.get("skip"):
+                return t
+        return None
+
+    def view(self):
+        t = sorted(x for x in (self.next(a) for a in self.list() if a["on"]) if x)
+        return t[0].strftime("%Y-%m-%dT%H:%M") if t else None
+
+    async def light(self, a, f, key, slow=30):
+        """f va de 0 à 1 ; renvoie False si quelqu'un a éteint ou si la pièce était déjà allumée."""
+        g = (await hue_req("GET", f"/{cfg['hue']['user']}/groups/{a['room']}"))
+        on = bool((g.get("state") or {}).get("any_on"))
+        if key not in self.lit:
+            if on:
+                return False
+            self.lit[key] = True
+            await hue_put(f"groups/{a['room']}/action", {"on": True, "bri": 1, "ct": 500, "transitiontime": 0})
+            return True
+        if not on:
+            return False
+        # l'œil perçoit la lumière de façon non linéaire : montée douce au début
+        await hue_put(f"groups/{a['room']}/action", {"bri": max(1, round(2.54 * a["level"] * f ** 1.8)), "ct": round(500 - 200 * f), "transitiontime": slow * 10})
+        return True
+
+    async def hello(self, a):
+        text = "Il est " + a["time"].replace(":", " h ") + "."
+        if cfg.get("city"):
+            w = await Home.safe(cached("weather", 900, weather))
+            if w:
+                rain = max((h["rain"] or 0 for h in w["hours"][:12]), default=0)
+                text += f" {round(w['temp'])}° à {w['city']}, de {round(w['min'])}° à {round(w['max'])}° aujourd'hui" + (f", risque de pluie {rain} %." if rain >= 30 else ", pas de pluie prévue.")
+        if (cfg.get("notif") or {}).get("topic"):
+            await Home.safe(alerts.send("Bonjour !", text, "sunny", force=True))
+
+    async def step(self):
+        now, save = dt.datetime.now(), False
+        v = home.view()
+        empty = bool(v) and not any(p["home"] for p in v["people"])
+        for a in self.list():
+            if not a["on"]:
+                continue
+            t = self.next(a, now - dt.timedelta(seconds=90))
+            if not t or a.get("done") == str(t):
+                continue
+            left = (t - now).total_seconds()
+            if left > a["minutes"] * 60:
+                continue
+            if empty:
+                a["done"], save = str(t), True
+                continue
+            if left <= 0:
+                if a.get("weather", True):
+                    await self.hello(a)
+                a["done"], save = str(t), True
+                self.lit.pop(a["id"], None)
+            elif a.get("off") != str(t) and cfg.get("hue") and a.get("room"):
+                if not await self.light(a, 1 - left / (a["minutes"] * 60), a["id"]):
+                    a["off"], save = str(t), True       # éteinte à la main, ou déjà allumée : on n'insiste pas
+        if save:
+            store.save()
+
+    async def demo(self, a):
+        try:
+            for k in range(13):
+                if not await self.light(a, k / 12, "essai", 5):
+                    break
+                await asyncio.sleep(5 if k else 1)
+        except Err as e:
+            print("Essai du réveil :", e, flush=True)
+        finally:
+            self.lit.pop("essai", None)
+
+    async def loop(self):
+        while True:
+            await asyncio.sleep(30)
+            try:
+                await self.step()
+            except Err as e:
+                print("Réveil :", e, flush=True)
+            except Exception as e:
+                print("Réveil :", repr(e), flush=True)
+
+
+wake = Wake()
+
+
 # ---------------------------------------------------------------- Notifications (ntfy)
 NTFY = os.environ.get("NTFY_URL", "https://ntfy.sh").rstrip("/")
 ALERTS = {"device": "Appareil inconnu sur le Wi-Fi", "robot": "Aspirateur : problème ou nettoyage fini", "disk": "Disque du NAS presque plein",
@@ -1630,7 +1828,7 @@ async def state(request):
     if cfg.get("pc"):
         jobs["pc"] = pc.get(15)
     res = await asyncio.gather(*jobs.values(), return_exceptions=True)
-    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "films": len(media.items), "elec": elec.brief(), "home": home.view(), "notif": bool((cfg.get("notif") or {}).get("topic")), "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
+    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "films": len(media.items), "elec": elec.brief(), "home": home.view(), "film": film.conf()["on"], "wake": wake.view(), "notif": bool((cfg.get("notif") or {}).get("topic")), "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
         "freebox": bool(cfg.get("fbx_token")), "hue": (cfg.get("hue") or {}).get("ip"), "tv": (cfg.get("tv") or {}).get("ip"),
         "dreame": (cfg.get("dreame") or {}).get("name"), "go2rtc": cfg.get("go2rtc"), "pc": cfg.get("pc"), "city": (cfg.get("city") or {}).get("name")}}
     for k, v in zip(jobs, res):
@@ -1639,6 +1837,60 @@ async def state(request):
         else:
             out[k] = v
     return web.json_response(out)
+
+
+@R.get("/api/auto")
+async def auto_view(request):
+    rooms = (await cached("hue", 10, hue_state))["rooms"] if cfg.get("hue") else []
+    return web.json_response({"film": film.conf(), "wake": wake.list(), "rooms": [{"id": x["id"], "name": x["name"]} for x in rooms], "notif": bool((cfg.get("notif") or {}).get("topic"))})
+
+
+@R.post("/api/auto")
+async def auto_do(request):
+    b = await request.json()
+    a = b["a"]
+    if a == "film":
+        if film.state != "stop":                # réglage changé en plein film : on remet d'abord les lampes
+            await Home.safe(film.set("stop", True))
+        cfg["film"] = {"on": bool(b["on"]), "room": str(int(b["room"])), "level": min(60, max(0, int(b["level"]))), "night": bool(b["night"]), "pause": bool(b["pause"])}
+    elif a == "filmtry":
+        if film.state != "stop":
+            raise Err("Un film est en cours")
+        await film.set("play", True)
+        if not film.saved:
+            await film.set("stop", True)
+            raise Err("Allume d'abord une lampe dans cette pièce")
+
+        async def end():
+            await asyncio.sleep(6)
+            await Home.safe(film.set("stop", True))
+        wake.trial = asyncio.create_task(end())
+    elif a == "wake":
+        out = []
+        for x in b["list"][:6]:
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(x["time"])):
+                raise Err("Heure invalide")
+            old = next((o for o in wake.list() if o["id"] == x.get("id")), {})
+            keep = {k: old[k] for k in ("done", "off") if k in old} if old.get("time") == x["time"] else {}
+            out.append({**keep, "id": str(x.get("id") or secrets.token_hex(4))[:16], "time": x["time"], "days": sorted({int(d) for d in x["days"] if 0 <= int(d) < 7}), "on": bool(x["on"]), "room": str(int(x["room"])),
+                        "minutes": min(60, max(5, int(x["minutes"]))), "level": min(100, max(10, int(x["level"]))), "weather": bool(x.get("weather", True)), **({"skip": str(x["skip"])[:10]} if x.get("skip") else {})})
+        cfg["wake"] = out
+    elif a == "waketry":
+        if wake.trial and not wake.trial.done():
+            raise Err("Un essai est déjà en cours")
+        if any(x["on"] for x in (await film_room(b["room"]))):
+            raise Err("Éteins d'abord les lampes de cette pièce")
+        wake.trial = asyncio.create_task(wake.demo({"room": str(int(b["room"])), "level": min(100, max(10, int(b["level"])))}))
+    else:
+        raise Err("Action inconnue")
+    store.save()
+    return web.json_response({"ok": True})
+
+
+async def film_room(room):
+    h = await hue_state()
+    ids = next((x["lights"] for x in h["rooms"] if x["id"] == str(room)), [])
+    return [x for x in h["lights"] if x["id"] in ids]
 
 
 @R.get("/api/home")
@@ -1836,6 +2088,8 @@ async def media_do(request):
         if x:
             x["last"], x["pos"] = time.monotonic(), max(0.0, float(b["pos"]) - float(b.get("base") or 0))
         media.save(b["id"], b["pos"], b["dur"])
+        if b.get("film") in ("play", "pause", "stop"):
+            await Home.safe(film.beat(b["film"]))
         return web.json_response({"ok": True, "lost": bool(b.get("sid")) and not x})
     elif a == "stop":
         await media.stop(str(b.get("sid") or ""))
@@ -1843,8 +2097,12 @@ async def media_do(request):
         media.get(b["id"])
         media.prog[b["id"]] = {"pos": 0, "dur": 0, "seen": bool(b["on"]), "at": 0}
         media.store()
+    elif a == "film" and b["state"] in ("play", "pause", "stop"):
+        await Home.safe(film.beat(b["state"]))
     elif a == "cast":
         await media.cast(b["id"], b.get("start"), request.host)
+        film.cast = True
+        await Home.safe(film.beat("play"))
     elif a == "castctl":
         await media.dlna({"pause": "Pause", "play": "Play", "stop": "Stop"}[b["do"]], **({"Speed": 1} if b["do"] == "play" else {}))
     else:
@@ -2101,7 +2359,7 @@ async def index(request):
 
 async def life(app):
     S["http"] = aiohttp.ClientSession()
-    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop()), asyncio.create_task(media.loop()), asyncio.create_task(alerts.loop()), asyncio.create_task(elec.loop()), asyncio.create_task(home.loop())]
+    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop()), asyncio.create_task(media.loop()), asyncio.create_task(alerts.loop()), asyncio.create_task(elec.loop()), asyncio.create_task(home.loop()), asyncio.create_task(film.loop()), asyncio.create_task(wake.loop())]
     yield
     for t in tasks:
         t.cancel()
