@@ -1,5 +1,5 @@
 {
- "version": "1.2.0",
- "notes": "Météo détaillée : 24 heures, 7 jours, vent, pluie et soleil.",
- "sha256": "0e0dc6ee63ff4aa884bb305ac6b812b77620a2439d2cadf1e97fae4d73907bdf"
+ "version": "1.2.1",
+ "notes": "Caméras en vidéo directe dans les vignettes, sans clignotement.",
+ "sha256": "bf352242dffefe9c8eab8d6e28d77ac173ab8c4b89dca0cb3bf783cc1adf3dd1"
 }

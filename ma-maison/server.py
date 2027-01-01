@@ -823,6 +823,36 @@ async def cam(request):
     return web.Response(body=await cached("img:" + name, 5, grab), content_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
+@R.get("/api/live")
+async def live(request):
+    """Relaie la vidéo en direct de go2rtc : même adresse, même code d'accès que le reste."""
+    if not cfg.get("go2rtc") or request.query["src"] not in await cached("cams", 30, cams):
+        raise Err("Caméra inconnue")
+    try:
+        far = await S["http"].ws_connect("ws" + cfg["go2rtc"][4:] + "/api/ws?src=" + quote(request.query["src"], safe=""), max_msg_size=0, heartbeat=20)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+        raise Err("Caméra injoignable") from e
+    near = web.WebSocketResponse(heartbeat=20, max_msg_size=1_000_000)
+    await near.prepare(request)
+
+    async def pump(a, b):
+        async for m in a:
+            if m.type == aiohttp.WSMsgType.TEXT:
+                await b.send_str(m.data)
+            elif m.type == aiohttp.WSMsgType.BINARY:
+                await b.send_bytes(m.data)
+    tasks = [asyncio.create_task(pump(near, far)), asyncio.create_task(pump(far, near))]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await far.close()
+        await near.close()
+    return near
+
+
 @R.get("/")
 async def index(request):
     return web.FileResponse(HERE / "static" / "index.html", headers={"Cache-Control": "no-cache"})

@@ -32,7 +32,7 @@ h1{font-size:28px;margin:0 0 16px;font-weight:600}h2{font-size:18px;margin:26px 
 input[type=range]{width:100%;height:44px;accent-color:var(--ac);margin:0}
 .sw{width:52px;height:32px;min-height:32px;border-radius:16px;padding:3px;background:#47505c;flex:none;display:flex}.sw i{width:26px;height:26px;border-radius:50%;background:#fff;transition:transform .15s}.sw.on{background:var(--ac)}.sw.on i{transform:translateX(20px)}
 .cam{padding:0;overflow:hidden;position:relative;aspect-ratio:16/9;background:#0c0e11}.cam img{width:100%;height:100%;object-fit:cover;display:block}.cam span{position:absolute;left:12px;bottom:10px;background:#000b;padding:4px 10px;border-radius:10px;font-size:14px}
-.cam em{position:absolute;inset:0;display:grid;place-items:center;color:var(--mu);font-style:normal}
+.cam img[hidden]{display:none}.cam mm-cam{position:absolute;inset:0;opacity:0;pointer-events:none}.cam.live mm-cam{opacity:1}.cam.one{border-radius:16px}.cam.one.live mm-cam{pointer-events:auto}.cam.live>span::before{content:'';display:inline-block;width:8px;height:8px;border-radius:50%;background:#ff5a4f;margin-right:7px;vertical-align:1px}.cam em{position:absolute;inset:0;display:grid;place-items:center;color:var(--mu);font-style:normal}
 dl{margin:0}dl div{display:flex;justify-content:space-between;gap:18px;padding:11px 0;border-bottom:1px solid #353c46}dt{color:var(--mu);flex:none}dd{margin:0;text-align:right;overflow-wrap:anywhere;user-select:text}
 dialog{border:0;background:var(--card);color:inherit;border-radius:26px;padding:22px;width:min(560px,calc(100vw - 24px));max-height:88dvh;overflow:auto}dialog::backdrop{background:#000a}
 dialog.full{width:min(1100px,100vw);padding:14px}iframe{width:100%;aspect-ratio:16/9;border:0;border-radius:16px;background:#000;display:block}
@@ -75,7 +75,7 @@ const deg=n=>n==null?'—':Math.round(n)+'°',jour=(d,i)=>i==0?"Aujourd'hui":i==
 const hoursH=(w,n)=>`<div class="hrs">${w.hours.slice(0,n).map(h=>`<span><small>${e(h.time)} h</small>${wi(h.code,h.day)}<b>${deg(h.temp)}</b><small class="${h.rain>=30?'wet':''}">${h.rain==null?'':e(h.rain)+' %'}</small></span>`).join('')}</div>`;
 const need=(t,n)=>`<div class="c"><b>${t}</b><p class="mu">${n}</p><button class="p" data-tab="set">Connecter</button></div>`;
 const errc=k=>st.errors[k]?`<p class="warn">${e(st.errors[k])}</p>`:'';
-const camCard=n=>`<button class="c cam" data-cam="${e(n)}"><em>Chargement…</em><img alt="" data-src="/api/cam?src=${encodeURIComponent(n)}"><span>${e(n)}</span></button>`;
+const camCard=n=>`<button class="c cam" data-cam="${e(n)}"><em>Chargement…</em><img alt="" hidden><mm-cam data-n="${e(n)}"></mm-cam><span>${e(n)}</span></button>`;
 const hostRow=h=>`<button class="row" data-host="${e(h.id)}">${ic(hostIcon(h))}<span><b>${e(h.name)}</b><span class="mu sm">${e([h.ipv4,h.vendor].filter(Boolean).join(', ')||h.mac)}</span></span><span class="sm ${h.active?'on-t':'off-t'}">${isNew(h)?'<i class="badge" style="font-style:normal">Nouveau</i> ':''}${h.active?'En ligne':ago(h.last_seen)}</span></button>`;
 const RS={1:'Aspire',2:'En attente',3:'En pause',4:'En erreur',5:'Retourne à la base',6:'En charge',7:'Lave le sol',8:'Sèche la serpillière',9:'Lave la serpillière',10:'Va laver la serpillière',11:'Cartographie',12:'Aspire et lave',13:'Chargé',14:'Se met à jour',20:'Remplit son réservoir',21:'Lavage en pause',22:'Vide son bac',23:'Télécommandé',24:'Charge intelligente',25:'Second passage',27:'Nettoie une zone',28:'Va vider son bac',29:'En attente',30:'Nettoie la station',34:'Vide son bac',35:'Sèche le sac',97:'Raccourci en cours'};
 const rs=r=>RS[r.state]||(r.state==null?'État inconnu':'État n° '+e(r.state)),busy=r=>!!r&&[1,7,9,10,11,12,20,25,27,28,37,38,97].includes(r.state);
@@ -119,11 +119,17 @@ bot(){const r=st.robot;if(!st.setup.dreame)return'<h1>Aspirateur</h1>'+need('Dre
 set(){const s=st.setup,g=(re)=>(st.hosts||[]).find(h=>re.test([h.vendor,h.name].join(' ')))?.ipv4||'',done=(n,v)=>`<div class="bar"><span class="on-t">Connecté${typeof v=='string'?' : '+e(v):''}</span><button class="d" data-forget="${n}">Retirer</button></div>`;
  const f=(n,t,h,ph,val,b)=>`<div class="c"><b>${t}</b>${s[n]?done(n,s[n]):`<p class="mu sm">${h}</p>${ph?`<input type="text" id="i-${n}" aria-label="${t}" placeholder="${ph}" value="${e(val)}" autocapitalize="off" autocorrect="off" style="margin-bottom:10px">`:''}<button class="p" data-set="${n}">${b}</button>`}</div>`;
  return `<h1>Réglages</h1><div class="g w">${f('freebox','Freebox','Touche Connecter, puis appuie sur la flèche droite en façade de la Freebox.','','','Connecter')}${f('hue','Philips Hue','Appuie sur le bouton rond du pont Hue, puis touche Connecter.','IP du pont Hue',g(/signify|philips|hue/i),'Connecter')}${f('tv','TV Samsung','Allume la télé, touche Connecter, puis choisis Autoriser sur son écran.','IP de la télé',g(/samsung.*(tv|qled|qe1)|^tv/i),'Connecter')}${f('go2rtc','Caméras (go2rtc)','Adresse de go2rtc sur ton NAS.','http://192.168.1.10:1984','http://'+location.hostname+':1984','Connecter')}<div class="c"><b>Aspirateur Dreame</b>${s.dreame?done('dreame',s.dreame):`<p class="mu sm">Identifiants de l'appli Dreamehome. Le mot de passe n'est pas enregistré.</p><input type="email" id="i-duser" aria-label="E-mail Dreamehome" placeholder="E-mail Dreamehome" autocapitalize="off" autocorrect="off" style="margin-bottom:10px"><input type="password" id="i-dpass" aria-label="Mot de passe Dreamehome" placeholder="Mot de passe" autocomplete="off" style="margin-bottom:10px"><button class="p" data-set="dreame">Connecter</button>`}</div>${f('city','Météo','Ville affichée sur l\'accueil.','Ta ville','','Enregistrer')}<div class="c"><div class="bar"><b>Mises à jour</b><span class="mu sm">Version ${e(st.version||'')}</span></div><div class="opt"><span>Automatiques, vers 4 h</span><button class="sw ${st.auto_update?'on':''}" data-auto role="switch" aria-checked="${!!st.auto_update}" aria-label="Mises à jour automatiques"><i></i></button></div><div class="chips"><button class="p" data-upc>Vérifier</button><button data-upf>Installer un fichier</button></div></div></div>`}};
+function morph(a,b){if(a.dataset?.cam!=null&&a.dataset.cam==b.dataset?.cam)return;
+ for(const x of[...a.attributes])if(!b.hasAttribute(x.name)&&!(a==$('main')))a.removeAttribute(x.name);
+ for(const x of b.attributes)if(a.getAttribute(x.name)!=x.value){a.setAttribute(x.name,x.value);if(x.name=='value'&&a!=document.activeElement)a.value=x.value}
+ if(a.type=='range')a.value=b.getAttribute('value');
+ if(a.hasAttribute('data-clock')||a.hasAttribute('data-date'))return;
+ const A=[...a.childNodes],B=[...b.childNodes];
+ B.forEach((n,i)=>{const o=A[i];if(!o)a.append(n);else if(o.nodeName!=n.nodeName||o.dataset?.cam!=n.dataset?.cam||o.id!=n.id)o.replaceWith(n);else if(o.nodeType==3){if(o.data!=n.data)o.data=n.data}else morph(o,n)});
+ A.slice(B.length).forEach(n=>n.remove());if(a.nodeName=='SELECT'){const o=[...a.options].find(o=>o.hasAttribute('selected'));if(o)a.value=o.value}}
 function render(){if(!$('nav'))$('#app').innerHTML=`<nav>${[['home','Accueil'],['light','Lumières'],['cam','Caméras'],['tv','Télé'],['bot','Robot'],['net','Réseau'],['set','Réglages']].map(([a,b])=>`<button data-tab="${a}">${ic(a)}${b}</button>`).join('')}</nav><main></main>`;
  document.querySelectorAll('nav button').forEach(b=>{b.classList.toggle('on',b.dataset.tab==tab);b.dataset.tab==tab?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current')});
- const old={};document.querySelectorAll('main .cam img').forEach(i=>{if(i.src)old[i.dataset.src]=i.src});const a=document.activeElement?.id,p=document.activeElement?.selectionStart;
- $('main').innerHTML=V[tab]();document.querySelectorAll('main .cam img').forEach(i=>{i.onload=()=>i.previousElementSibling.textContent='';i.onerror=()=>{i.style.visibility='hidden';i.previousElementSibling.textContent='Caméra injoignable'};i.src=old[i.dataset.src]||i.dataset.src+'&t='+Date.now()});
- if(a&&$('#'+a)){$('#'+a).focus();try{$('#'+a).setSelectionRange(p,p)}catch{}}tick()}
+ const m=$('main'),t=document.createElement('main');t.innerHTML=V[tab]();if(m.dataset.tab!=tab){m.replaceChildren(...t.childNodes);m.dataset.tab=tab}else morph(m,t);tick()}
 function tick(){const d=new Date;document.querySelectorAll('[data-clock]').forEach(x=>x.textContent=d.toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'}));const t=d.toLocaleDateString('fr-FR',{weekday:'long',day:'numeric',month:'long'});document.querySelectorAll('[data-date]').forEach(x=>x.textContent=t[0].toUpperCase()+t.slice(1));
  if(innerWidth>=800&&$('nav')&&Date.now()-last>180000&&!$('#dlg').open)$('#idle').classList.add('on')}
 async function load(){if(document.hidden||!$('main')&&started)return;try{st=await api('state'+(tab=='bot'?'?robot=1':''));offline=false}catch(x){if(!$('main')&&started)return;offline=true}
@@ -149,7 +155,7 @@ document.addEventListener('click',async v=>{const b=v.target.closest('button');i
  else if(d.sw){const l=st.hue.lights.find(x=>x.id==d.sw);l.on=!l.on;render();act({a:'light',id:d.sw,set:{on:l.on}})}
  else if(d.room)act({a:'light',group:true,id:d.room,set:{on:!d.on}});else if('alloff'in d)act({a:'light',group:true,id:0,set:{on:false}},'Tout est éteint');
  else if(d.light)lightDlg(d.light);else if(d.hue)act({a:'light',id:d.id,set:{on:true,hue:+d.hue,sat:254}});
- else if(d.cam)open(`<div class="bar" style="margin-bottom:12px"><b>${e(d.cam)}</b><span class="on-t">En direct</span></div><iframe allow="autoplay; fullscreen" allowfullscreen title="Caméra en direct" src="${e(st.go2rtc)}/stream.html?src=${encodeURIComponent(d.cam)}&mode=webrtc,mse,hls,mjpeg"></iframe>`,true);
+ else if(d.cam)open(`<p style="margin:0 0 12px"><b>${e(d.cam)}</b></p><div class="c cam one" data-cam="${e(d.cam)}"><em>Chargement…</em><img alt="" hidden><mm-cam data-n="${e(d.cam)}" data-full></mm-cam></div>`,true);
  else if(d.key){navigator.vibrate?.(10);act({a:'key',key:d.key})}else if('tvp'in d)act({a:'tvpower'},st.tv?.on?'Extinction':'Allumage demandé');else if(d.app)act({a:'app',app:d.app},'Ouverture sur la télé');
  else if('wx'in d)wxDlg();else if('lcm'in d)window.open('https://www.lachainemeteo.com/','_blank','noopener');else if('box'in d)boxDlg();else if(d.host)hostDlg(d.host);else if(d.filter){filter=d.filter;render()}
  else if(d.ren){const h=st.hosts.find(x=>x.id==d.ren);open(`<h1>Renommer</h1><input type="text" id="nn" aria-label="Nouveau nom" maxlength="60" value="${e(h.name)}"><button class="p" id="yes" style="width:100%;margin-top:12px">Enregistrer</button>`);$('#yes').onclick=async()=>{if(await act({a:'rename',id:h.id,name:$('#nn').value.trim()||h.name},'Nom enregistré'))dlg.close()}}
@@ -166,6 +172,19 @@ document.addEventListener('input',v=>{if(v.target.id=='q'){q=v.target.value;rend
 for(const n of['pointerdown','keydown'])document.addEventListener(n,v=>{last=Date.now();if(v.target.type=='range')touching=true;if($('#idle').classList.contains('on')){setTimeout(()=>$('#idle').classList.remove('on'),300)}},true);
 for(const n of['pointerup','pointercancel'])document.addEventListener(n,()=>setTimeout(()=>{if(!document.querySelector('[data-set]:disabled'))touching=false},50),true);
 document.addEventListener('visibilitychange',()=>{last=Date.now();load()});
-setInterval(tick,1000);setInterval(load,5000);setInterval(()=>{if(!document.hidden)document.querySelectorAll('main .cam img').forEach(i=>{i.style.visibility='';i.src=i.dataset.src+'&t='+Date.now()})},20000);
+setInterval(tick,1000);setInterval(load,5000);
+// Photo de secours : la suivante est chargée en entier avant de remplacer la précédente, donc rien ne clignote.
+async function shots(){if(!document.hidden)await Promise.all([...document.querySelectorAll('.cam:not(.live)')].map(async c=>{const i=c.querySelector('img'),t=c.querySelector('em');try{const r=await fetch('/api/cam?src='+encodeURIComponent(c.dataset.cam));if(!r.ok)throw 0;const u=URL.createObjectURL(await r.blob()),n=new Image;n.src=u;await n.decode();const o=i.src;i.src=u;i.hidden=false;t.textContent='';if(o)URL.revokeObjectURL(o)}catch{if(i.hidden)t.textContent='Caméra injoignable'}}));setTimeout(shots,3000)}
+setTimeout(shots,600);
 (async()=>{try{const h=await api('hello');started=true;if(!h.logged)return login(h.first);render();load()}catch(x){started=true;render();say(x.message)}})();
+</script>
+<script type="module">
+import {VideoRTC} from '/s/video-rtc.js';
+customElements.define('mm-cam',class extends VideoRTC{
+ constructor(){super();this.mode='webrtc,mse';this.media='video';this.DISCONNECT_TIMEOUT=1500;this.pcConfig={bundlePolicy:'max-bundle',iceServers:[],sdpSemantics:'unified-plan'}}
+ connectedCallback(){const full='full'in this.dataset;if(full)this.media='video,audio';super.connectedCallback();if(!this.wsURL)this.src='/api/live?src='+encodeURIComponent(this.dataset.n);
+  clearInterval(this.watch);let t=-1,still=0;this.watch=setInterval(()=>{const v=this.video,go=v.currentTime!=t&&v.videoWidth>0&&!v.paused;t=v.currentTime;still=go?0:still+1;const c=this.closest('.cam');if(go&&v.currentTime>0)c?.classList.add('live');else if(still>6)c?.classList.remove('live')},1000)}
+ disconnectedCallback(){clearInterval(this.watch);super.disconnectedCallback()}
+ oninit(){super.oninit();const v=this.video;v.muted=true;v.controls='full'in this.dataset;v.style.objectFit='full'in this.dataset?'contain':'cover'}
+});
 </script></body></html>
