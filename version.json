@@ -1,5 +1,5 @@
 {
- "version": "2.3.0",
- "notes": "Bouton Rafraîchir sur tous les écrans et sur la télé.",
- "sha256": "3d7ce9ef1d792830b700505b00dab2658ea677fb21456db743eb8a50068370ce"
+ "version": "2.4.0",
+ "notes": "Notifications sur le téléphone avec ntfy : appareil inconnu, aspirateur, disques, température, caméras et mises à jour.",
+ "sha256": "86c1fa45259dee5e38ad06763b6d286a7a0878772cb6a0e0f388b88ee5528fb6"
 }

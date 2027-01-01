@@ -1054,6 +1054,147 @@ class Media:
 media = Media()
 
 
+# ---------------------------------------------------------------- Notifications (ntfy)
+NTFY = os.environ.get("NTFY_URL", "https://ntfy.sh").rstrip("/")
+ALERTS = {"device": "Appareil inconnu sur le Wi-Fi", "robot": "Aspirateur : problème ou nettoyage fini", "disk": "Disque du NAS presque plein",
+          "heat": "NAS trop chaud", "camera": "Caméra qui ne répond plus", "update": "Ma Maison mise à jour"}
+CLEANING = {1, 7, 9, 10, 11, 12, 20, 25, 27, 28, 37, 38, 97}
+
+
+class Alerts:
+    def __init__(self):
+        self.hot, self.miss = 0, {}
+        self.was, self.err, self.t = None, 0, {}
+
+    def due(self, k, sec):
+        if time.monotonic() - self.t.get(k, -1e9) < sec:
+            return False
+        self.t[k] = time.monotonic()
+        return True
+
+    def on(self, k):
+        n = cfg.get("notif") or {}
+        return bool(n.get("topic")) and n.get("on", {}).get(k, True)
+
+    async def send(self, title, text, tag="house", urgent=False, force=False):
+        n = cfg["notif"]
+        h = time.localtime().tm_hour
+        night = n.get("night", True) and (h >= 23 or h < 7) and not urgent and not force
+        try:
+            async with S["http"].post(NTFY, json={"topic": n["topic"], "title": title, "message": text, "tags": [tag], "priority": 2 if night else 4 if urgent else 3},
+                                      timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    raise Err(f"ntfy a refusé le message (code {r.status})")
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            raise Err("Le service ntfy ne répond pas") from e
+
+    async def edge(self, key, bad, title, text, tag, back=None, urgent=False):
+        """Prévient une seule fois quand le problème arrive, et une fois quand il disparaît si « back » est donné."""
+        f = self.flags
+        if bad and not f.get(key):
+            await self.send(title, text, tag, urgent)
+            f[key] = True
+            store.save()
+        elif not bad and f.get(key):
+            if back:
+                await self.send(back, "Tout est revenu à la normale.", "white_check_mark")
+            f.pop(key)
+            store.save()
+
+    @property
+    def flags(self):        # gardé sur le disque : un redémarrage ne répète pas les alertes
+        return cfg["notif"].setdefault("flags", {})
+
+    async def devices(self):
+        hosts, n = await cached("hosts", 30, fbx.hosts), cfg["notif"]
+        if not hosts:
+            return
+        if "known" not in n:        # première fois : tout ce qui est déjà passé sur la box est considéré comme connu
+            n["known"] = [h["id"] for h in hosts]
+            store.save()
+            return
+        known = set(n["known"])
+        new = [h for h in hosts if h["id"] not in known]
+        for h in [x for x in new if x["active"]][:5]:
+            mac = re.sub(r"[^0-9a-fA-F]", "", h["mac"] or "00")
+            private = len(mac) == 12 and int(mac[:2], 16) & 2
+            about = ", ".join(x for x in (h["vendor"], h["ipv4"]) if x)
+            await self.send("Nouvel appareil sur ton réseau", h["name"] + (f" ({about})" if about else "") + (
+                ". Son adresse est privée : c'est peut-être un de tes téléphones qui en a changé." if private else "."), "eyes")
+            n["known"].append(h["id"])
+            store.save()
+
+    async def robot(self):
+        r = await cached("robot", 50, robot.state)
+        err, st = r.get("error") or 0, r.get("state")
+        if err > 0 and err != self.err:
+            await self.send("L'aspirateur a besoin de toi", f"{r['name']} signale un problème (code {err}). Détails dans Ma Maison, écran Robot.", "warning", True)
+        self.err = err
+        if st in CLEANING:
+            self.was = (r.get("area"), r.get("time"))
+        elif self.was and st in (2, 6, 8, 13, 24) and not r.get("task") and err <= 0:
+            a, t = r.get("area") or self.was[0], r.get("time") or self.was[1]
+            self.was = None
+            await self.send("Nettoyage terminé", f"{r['name']} a fini" + (f" : {a} m² en {t} min." if a and t else "."), "sparkles")
+
+    async def cameras(self):
+        for c in await cached("cams", 30, cams):
+            try:
+                async with S["http"].get(cfg["go2rtc"] + "/api/frame.jpeg", params={"src": c}, timeout=aiohttp.ClientTimeout(total=25)) as r:
+                    ok = r.status == 200 and len(await r.read()) > 500
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                ok = False
+            first = c not in self.miss
+            self.miss[c] = 0 if ok else self.miss.get(c, 0) + 1
+            if first and not ok:            # déjà muette au démarrage : on n'alerte que si elle a fonctionné une fois
+                self.miss[c] = -10 ** 9
+            await self.edge("cam:" + c, self.miss[c] >= 2, "Caméra muette", f"La caméra « {c} » ne répond plus depuis environ 10 minutes.", "movie_camera", f"La caméra « {c} » est revenue")
+
+    async def step(self):
+        n = cfg["notif"]
+        if n.get("version") != VERSION:
+            old, n["version"] = n.get("version"), VERSION
+            store.save()
+            if old and self.on("update"):
+                await self.send("Ma Maison est à jour", f"Version {VERSION} installée.", "arrow_up")
+        jobs = []
+        if cfg.get("fbx_token") and self.on("device"):
+            jobs.append(self.devices())
+        if (cfg.get("dreame") or {}).get("did") and self.on("robot") and self.due("robot", 55 if self.was else 175):
+            jobs.append(self.robot())
+        if cfg.get("go2rtc") and self.on("camera") and self.due("cam", 300):
+            jobs.append(self.cameras())
+        if self.on("disk") and self.due("disk", 600):
+            for d in nas.spaces():
+                u = 100 * d["used"] / d["total"]
+                lim = 88 if self.flags.get("disk:" + d["name"]) else 90
+                jobs.append(self.edge("disk:" + d["name"], u >= lim, "Disque presque plein", f"{d['name']} est rempli à {u:.0f} %, il reste {(d['total'] - d['used']) / 1e9:.0f} Go.", "floppy_disk"))
+        if self.on("heat") and nas.now.get("cpu_temp") is not None:
+            t = nas.now["cpu_temp"]
+            self.hot = self.hot + 1 if t >= 85 else 0
+            jobs.append(self.edge("heat", self.hot >= 3 or bool(self.flags.get("heat")) and t > 75, "Le NAS chauffe", f"Son processeur est à {t} °C depuis plusieurs minutes.", "fire", "Le NAS a refroidi", True))
+        for x in await asyncio.gather(*jobs, return_exceptions=True):
+            if isinstance(x, Exception) and not isinstance(x, Err):
+                print("Alerte :", repr(x), flush=True)
+
+    async def loop(self):
+        every = float(os.environ.get("ALERT_EVERY", "60"))
+        while True:
+            await asyncio.sleep(every)
+            if (cfg.get("notif") or {}).get("topic"):
+                try:
+                    await self.step()
+                except Exception as e:      # une alerte ratée ne doit rien bloquer
+                    print("Alertes :", repr(e), flush=True)
+
+    def view(self):
+        n = cfg.get("notif") or {}
+        return {"topic": n.get("topic"), "night": n.get("night", True), "list": [{"key": k, "label": v, "on": n.get("on", {}).get(k, True)} for k, v in ALERTS.items()]}
+
+
+alerts = Alerts()
+
+
 # ---------------------------------------------------------------- Mises à jour
 def vt(v):
     if not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", str(v)):
@@ -1245,7 +1386,7 @@ async def state(request):
     if cfg.get("pc"):
         jobs["pc"] = pc.get(15)
     res = await asyncio.gather(*jobs.values(), return_exceptions=True)
-    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "films": len(media.items), "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
+    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "nas": nas.now or None, "films": len(media.items), "notif": bool((cfg.get("notif") or {}).get("topic")), "me": request.remote, "auto_update": cfg.get("auto_update", True), "setup": {
         "freebox": bool(cfg.get("fbx_token")), "hue": (cfg.get("hue") or {}).get("ip"), "tv": (cfg.get("tv") or {}).get("ip"),
         "dreame": (cfg.get("dreame") or {}).get("name"), "go2rtc": cfg.get("go2rtc"), "pc": cfg.get("pc"), "city": (cfg.get("city") or {}).get("name")}}
     for k, v in zip(jobs, res):
@@ -1254,6 +1395,33 @@ async def state(request):
         else:
             out[k] = v
     return web.json_response(out)
+
+
+@R.get("/api/notif")
+async def notif_view(request):
+    return web.json_response(alerts.view())
+
+
+@R.post("/api/notif")
+async def notif_do(request):
+    b = await request.json()
+    a = b["a"]
+    if a == "start":
+        if not (cfg.get("notif") or {}).get("topic"):
+            # Ce nom sert de clé : il est donc long et tiré au hasard
+            cfg["notif"] = {"topic": "ma-maison-" + "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(18)), "on": {}, "night": True, "version": VERSION}
+    elif a == "stop":
+        cfg.pop("notif", None)
+    elif a == "test":
+        await alerts.send("Ma Maison", "Les notifications fonctionnent !", "tada", force=True)
+    elif a == "night":
+        cfg["notif"]["night"] = bool(b["on"])
+    elif a == "set" and b["key"] in ALERTS:
+        cfg["notif"].setdefault("on", {})[b["key"]] = bool(b["on"])
+    else:
+        raise Err("Action inconnue")
+    store.save()
+    return web.json_response(alerts.view())
 
 
 @R.post("/api/refresh")
@@ -1616,7 +1784,7 @@ async def index(request):
 
 async def life(app):
     S["http"] = aiohttp.ClientSession()
-    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop()), asyncio.create_task(media.loop())]
+    tasks = [asyncio.create_task(update_loop()), asyncio.create_task(nas.loop()), asyncio.create_task(media.loop()), asyncio.create_task(alerts.loop())]
     yield
     for t in tasks:
         t.cancel()
