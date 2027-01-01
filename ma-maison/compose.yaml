@@ -1,0 +1,13 @@
+services:
+  ma-maison:
+    build: .
+    container_name: ma-maison
+    network_mode: host        # nécessaire pour allumer la télé à distance (Wake-on-LAN)
+    restart: unless-stopped
+    environment:
+      - TZ=Europe/Paris
+      - PORT=8099
+    volumes:
+      - ./data:/data
+    security_opt:
+      - no-new-privileges:true

@@ -1,0 +1,50 @@
+MA MAISON - INSTALLATION
+
+1. Copier ma-maison.zip sur le NAS. Depuis le PC, dans le dossier du zip
+   (remplacer root par ton utilisateur SSH si besoin) :
+     scp ma-maison.zip root@IP-DU-NAS:/opt/
+
+2. Se connecter au NAS en SSH, puis :
+     cd /opt
+     python3 -m zipfile -e ma-maison.zip .
+     cd ma-maison
+     docker compose up -d --build
+
+3. Sur l'iPhone, dans Safari :  http://IP-DU-NAS:8099
+   Choisir un code, puis connecter les appareils dans Reglages.
+
+4. Partager > Sur l'ecran d'accueil. L'icone Ma Maison s'ouvre en plein ecran.
+   Android : Chrome > menu > Ajouter a l'ecran d'accueil.
+
+WI-FI, RENOMMAGE ET REDEMARRAGE DE LA FREEBOX
+   Freebox OS > Parametres de la Freebox > Gestion des acces > Applications >
+   Ma Maison : cocher "Modification des reglages de la Freebox".
+
+ALLUMER LA TELE A DISTANCE
+   Sur la tele, activer "Mise sous tension avec mobile" (Parametres > Connexion >
+   Reseau > Parametres experts ; l'emplacement peut varier).
+
+DEHORS
+   Passer par le VPN WireGuard. Ne pas ouvrir le port 8099 sur Internet :
+   la connexion n'est pas chiffree.
+
+CODE OUBLIE
+   Dans /opt/ma-maison, effacer data/config.json puis lancer
+   "docker compose restart". Il faudra reconnecter les appareils.
+
+CAMERAS
+   Verifier que go2rtc tourne :  docker ps | grep go2rtc
+   Son interface : http://IP-DU-NAS:1984  (Add > Xiaomi pour ajouter la C200).
+   Ensuite, Ma Maison > Reglages > Cameras.
+
+EN CAS DE PROBLEME
+   docker logs ma-maison
+
+METTRE A JOUR
+   Depuis la version 1.1 : Ma Maison > Reglages > Mises a jour (verification,
+   installation automatique vers 4 h, ou fichier ma-maison.zip).
+   Si une version plante au demarrage, la precedente revient toute seule.
+
+ASPIRATEUR DREAME
+   Connexion non officielle au service Dreamehome, qui peut changer sans prevenir.
+   Apres plusieurs mots de passe faux, Dreame peut bloquer le compte un moment.

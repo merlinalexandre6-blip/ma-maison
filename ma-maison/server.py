@@ -1,0 +1,827 @@
+"""Ma Maison : serveur local qui parle à la Freebox, Philips Hue, TV Samsung et go2rtc."""
+import asyncio, base64, hashlib, hmac, io, json, os, re, secrets, shutil, socket, time, zipfile
+from pathlib import Path
+from urllib.parse import quote
+import aiohttp
+from aiohttp import web
+
+HERE = Path(__file__).parent
+DATA = Path(os.environ.get("DATA_DIR", "/data"))
+CFG = DATA / "config.json"
+PORT = int(os.environ.get("PORT", "8099"))
+FBX = os.environ.get("FREEBOX_URL", "http://mafreebox.freebox.fr").rstrip("/")
+NAME = "Ma Maison"
+VERSION = (HERE / "VERSION").read_text().strip()
+REPO = "merlinalexandre6-blip/ma-maison"
+APPS = {"netflix": "3201907018807", "youtube": "111299001912", "prime": "3201910019365", "disney": "3201901017640"}
+KEYS = {"KEY_POWER", "KEY_VOLUP", "KEY_VOLDOWN", "KEY_MUTE", "KEY_CHUP", "KEY_CHDOWN", "KEY_UP", "KEY_DOWN", "KEY_LEFT",
+        "KEY_RIGHT", "KEY_ENTER", "KEY_RETURN", "KEY_HOME", "KEY_SOURCE", "KEY_PLAY", "KEY_PAUSE", "KEY_MENU"}
+
+
+class Err(Exception):
+    """Erreur lisible par l'utilisateur."""
+
+
+class Store:
+    def __init__(self):
+        DATA.mkdir(parents=True, exist_ok=True)
+        self.d = json.loads(CFG.read_text()) if CFG.exists() else {}
+
+    def save(self):
+        tmp = CFG.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(self.d, f, indent=1)
+        os.replace(tmp, CFG)
+
+
+store = Store()
+cfg = store.d
+S = {}            # session HTTP partagée
+cache = {}        # clé -> (heure, valeur)
+
+
+async def req(method, url, timeout=5, **kw):
+    try:
+        async with S["http"].request(method, url, timeout=aiohttp.ClientTimeout(total=timeout), **kw) as r:
+            return await r.json(content_type=None)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+        raise Err(f"Appareil injoignable ({type(e).__name__})") from e
+
+
+async def cached(key, ttl, fn):
+    hit = cache.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    val = await fn()
+    cache[key] = (time.time(), val)
+    return val
+
+
+def check_host(h):
+    h = str(h or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9.\-]{1,100}(:\d{1,5})?", h):
+        raise Err("Adresse IP invalide")
+    return h
+
+
+# ---------------------------------------------------------------- Freebox
+class Freebox:
+    def __init__(self):
+        self.base = self.token = None
+        self.perms = {}
+        self.lock = asyncio.Lock()
+
+    async def root(self):
+        if not self.base:
+            v = await req("GET", FBX + "/api_version")
+            self.base = f"{FBX}/api/v{int(float(v['api_version']))}/"
+        return self.base
+
+    async def pair(self):
+        r = await req("POST", await self.root() + "login/authorize/", json={
+            "app_id": "fr.local.mamaison", "app_name": NAME, "app_version": "1.0", "device_name": "NAS"})
+        if not r.get("success"):
+            raise Err(r.get("msg") or "La Freebox a refusé la demande")
+        cfg["fbx_pending"] = {"token": r["result"]["app_token"], "track": r["result"]["track_id"]}
+        store.save()
+
+    async def pair_status(self):
+        p = cfg.get("fbx_pending")
+        if not p:
+            return "granted" if cfg.get("fbx_token") else "none"
+        r = await req("GET", await self.root() + f"login/authorize/{p['track']}")
+        st = r["result"]["status"]
+        if st == "granted":
+            cfg["fbx_token"] = p["token"]
+            self.token = None
+        if st != "pending":
+            cfg.pop("fbx_pending", None)
+            store.save()
+        return st
+
+    async def login(self):
+        r = await req("GET", await self.root() + "login/")
+        pw = hmac.new(cfg["fbx_token"].encode(), r["result"]["challenge"].encode(), hashlib.sha1).hexdigest()
+        r = await req("POST", self.base + "login/session/", json={"app_id": "fr.local.mamaison", "password": pw})
+        if not r.get("success"):
+            raise Err("Accès Freebox refusé : refais la connexion dans Réglages")
+        self.token = r["result"]["session_token"]
+        self.perms = r["result"].get("permissions", {})
+
+    async def call(self, method, path, body=None):
+        if not cfg.get("fbx_token"):
+            raise Err("Freebox non connectée")
+        for attempt in (0, 1):
+            async with self.lock:
+                if not self.token:
+                    await self.login()
+            tok = self.token
+            r = await req(method, self.base + path, headers={"X-Fbx-App-Auth": tok}, **({"json": body} if body is not None else {}))
+            if r.get("success"):
+                return r.get("result")
+            if r.get("error_code") in ("auth_required", "invalid_session") and not attempt:
+                if self.token == tok:
+                    self.token = None
+                continue
+            if r.get("error_code") == "insufficient_rights":
+                raise Err("Droit manquant : Freebox OS > Paramètres > Gestion des accès > Applications > Ma Maison, "
+                          "coche « Modification des réglages de la Freebox »")
+            raise Err(r.get("msg") or "Erreur Freebox")
+
+    async def info(self):
+        sysd, con, wifi = await asyncio.gather(self.call("GET", "system/"), self.call("GET", "connection/"),
+                                               self.call("GET", "wifi/config/"), return_exceptions=True)
+        if isinstance(con, Exception):
+            raise con if isinstance(con, Err) else Err("Erreur Freebox")
+        sysd = {} if isinstance(sysd, Exception) else sysd
+        wifi = {} if isinstance(wifi, Exception) else wifi
+        mi = sysd.get("model_info") or {}
+        return {"model": mi.get("pretty_name") or "Freebox", "firmware": sysd.get("firmware_version"),
+                "uptime": sysd.get("uptime_val"), "serial": sysd.get("serial"), "mac": sysd.get("mac"),
+                "sensors": [{"name": s.get("name"), "value": s.get("value")} for s in sysd.get("sensors") or []],
+                "fans": [{"name": s.get("name"), "value": s.get("value")} for s in sysd.get("fans") or []],
+                "state": con.get("state"), "media": con.get("media"), "ipv4": con.get("ipv4"), "ipv6": con.get("ipv6"),
+                "rate_down": con.get("rate_down"), "rate_up": con.get("rate_up"),
+                "bytes_down": con.get("bytes_down"), "bytes_up": con.get("bytes_up"),
+                "bandwidth_down": con.get("bandwidth_down"), "bandwidth_up": con.get("bandwidth_up"),
+                "wifi": wifi.get("enabled"), "can_edit": bool(self.perms.get("settings"))}
+
+    async def hosts(self):
+        out = []
+        for h in await self.call("GET", "lan/browser/pub/") or []:
+            ips = h.get("l3connectivities") or []
+            ips = sorted(ips, key=lambda a: (not a.get("active"), -(a.get("last_activity") or 0)))
+            ap = h.get("access_point") or {}
+            wi = ap.get("wifi_information") or {}
+            out.append({"id": h.get("id"), "name": h.get("primary_name") or "Sans nom", "type": h.get("host_type"),
+                        "active": bool(h.get("active")), "reachable": bool(h.get("reachable")),
+                        "vendor": h.get("vendor_name"), "mac": (h.get("l2ident") or {}).get("id"),
+                        "ipv4": next((a["addr"] for a in ips if a.get("af") == "ipv4"), None),
+                        "ipv6": [a["addr"] for a in ips if a.get("af") == "ipv6" and a.get("active")],
+                        "first_seen": h.get("first_activity"), "last_seen": h.get("last_time_reachable") or h.get("last_activity"),
+                        "link": ap.get("connectivity_type"), "ssid": wi.get("ssid"), "band": wi.get("band"),
+                        "signal": wi.get("signal"), "rx": ap.get("rx_rate"), "tx": ap.get("tx_rate"),
+                        "names": sorted({n.get("name") for n in h.get("names") or [] if n.get("name")})})
+        return out
+
+
+fbx = Freebox()
+
+
+# ---------------------------------------------------------------- Philips Hue (pont)
+async def hue_req(method, path, body=None, ip=None):
+    ip = ip or cfg["hue"]["ip"]
+    # Le pont utilise un certificat auto-signé : chiffré, mais non vérifiable par une autorité publique.
+    try:
+        r = await req(method, f"https://{ip}/api{path}", json=body, ssl=False)
+    except Err:
+        r = await req(method, f"http://{ip}/api{path}", json=body)
+    if isinstance(r, list):
+        for x in r:
+            if "error" in x:
+                if x["error"].get("type") == 101:
+                    raise Err("Appuie sur le bouton rond du pont Hue, puis réessaie dans les 30 secondes")
+                raise Err("Hue : " + x["error"].get("description", "erreur"))
+    return r
+
+
+async def hue_pair(ip):
+    r = await hue_req("POST", "", {"devicetype": "ma_maison#nas"}, ip)
+    cfg["hue"] = {"ip": ip, "user": r[0]["success"]["username"]}
+    store.save()
+
+
+async def hue_state():
+    u = cfg["hue"]["user"]
+    lights, groups = await asyncio.gather(hue_req("GET", f"/{u}/lights"), hue_req("GET", f"/{u}/groups"))
+    ls = []
+    for i, l in lights.items():
+        st = l.get("state", {})
+        ct = ((l.get("capabilities") or {}).get("control") or {}).get("ct") or {}
+        ls.append({"id": i, "name": l.get("name"), "on": st.get("on"), "bri": st.get("bri"), "ct": st.get("ct"),
+                   "hue": st.get("hue"), "sat": st.get("sat"), "mode": st.get("colormode"), "color": "hue" in st,
+                   "ctmin": ct.get("min", 153), "ctmax": min(ct.get("max", 500), 500), "reachable": st.get("reachable"),
+                   "model": l.get("productname") or l.get("modelid"), "maker": l.get("manufacturername"),
+                   "firmware": l.get("swversion"), "uid": l.get("uniqueid")})
+    rooms = [{"id": i, "name": g.get("name"), "lights": g.get("lights", [])}
+             for i, g in groups.items() if g.get("type") in ("Room", "Zone")]
+    return {"lights": ls, "rooms": rooms}
+
+
+# ---------------------------------------------------------------- TV Samsung
+class TV:
+    def __init__(self):
+        self.ws = None
+        self.lock = asyncio.Lock()
+
+    async def info(self):
+        ip = cfg["tv"]["ip"]
+        try:
+            r = await req("GET", f"http://{ip}:8001/api/v2/", timeout=2)
+        except Err:
+            return {"on": False, "name": cfg["tv"].get("name", "TV Samsung"), "ip": ip, "mac": cfg["tv"].get("mac"),
+                    "paired": bool(cfg["tv"].get("token"))}
+        d = r.get("device", {})
+        if d.get("wifiMac") and d["wifiMac"] != cfg["tv"].get("mac"):
+            cfg["tv"]["mac"] = d["wifiMac"]
+            cfg["tv"]["name"] = d.get("name") or "TV Samsung"
+            store.save()
+        return {"on": d.get("PowerState", "on") == "on", "name": d.get("name"), "model": d.get("modelName"), "ip": ip,
+                "mac": d.get("wifiMac"), "os": d.get("OS"), "resolution": d.get("resolution"),
+                "network": d.get("networkType"), "firmware": d.get("firmwareVersion"), "paired": bool(cfg["tv"].get("token"))}
+
+    async def connect(self, wait=6):
+        if self.ws is not None and not self.ws.closed:
+            return
+        t = cfg["tv"]
+        url = f"wss://{t['ip']}:8002/api/v2/channels/samsung.remote.control?name={quote(base64.b64encode(NAME.encode()).decode())}"
+        if t.get("token"):
+            url += "&token=" + quote(t["token"])
+        try:
+            ws = await S["http"].ws_connect(url, ssl=False, timeout=aiohttp.ClientWSTimeout(ws_close=3))
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            raise Err("La télé ne répond pas. Est-elle allumée ?") from e
+        try:
+            async with asyncio.timeout(wait):
+                async for m in ws:
+                    if m.type != aiohttp.WSMsgType.TEXT:
+                        continue
+                    ev = json.loads(m.data)
+                    if ev.get("event") == "ms.channel.connect":
+                        tok = (ev.get("data") or {}).get("token")
+                        if tok and str(tok) != t.get("token"):
+                            t["token"] = str(tok)
+                            store.save()
+                        self.ws = ws
+                        asyncio.create_task(self.drain(ws))
+                        return
+                    if ev.get("event") in ("ms.channel.unauthorized", "ms.channel.timeOut"):
+                        break
+        except TimeoutError:
+            pass
+        await ws.close()
+        raise Err("Accepte « Ma Maison » sur l'écran de la télé, puis réessaie")
+
+    @staticmethod
+    async def drain(ws):
+        async for _ in ws:      # lit les messages pour que la connexion reste saine
+            pass
+
+    async def key(self, k):
+        async with self.lock:
+            for attempt in (0, 1):
+                await self.connect()
+                try:
+                    await self.ws.send_json({"method": "ms.remote.control", "params": {
+                        "Cmd": "Click", "DataOfCmd": k, "Option": "false", "TypeOfRemote": "SendRemoteKey"}})
+                    return
+                except (ConnectionError, aiohttp.ClientError):
+                    self.ws = None
+                    if attempt:
+                        raise Err("Connexion à la télé perdue")
+
+
+tv = TV()
+
+
+def wol(mac):
+    raw = bytes.fromhex(re.sub(r"[^0-9a-fA-F]", "", mac or ""))
+    if len(raw) != 6:
+        raise Err("Adresse MAC inconnue")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        for _ in range(3):
+            s.sendto(b"\xff" * 6 + raw * 16, ("255.255.255.255", 9))
+
+
+# ---------------------------------------------------------------- Caméras (go2rtc)
+async def cams():
+    r = await req("GET", cfg["go2rtc"] + "/api/streams", timeout=4)
+    return sorted((r or {}).keys())
+
+
+# ---------------------------------------------------------------- Météo (Open-Meteo, sans compte)
+async def weather():
+    c = cfg["city"]
+    r = await req("GET", "https://api.open-meteo.com/v1/forecast", timeout=8, params={
+        "latitude": c["lat"], "longitude": c["lon"], "current": "temperature_2m,weather_code",
+        "daily": "temperature_2m_max,temperature_2m_min", "timezone": "auto", "forecast_days": 1})
+    return {"city": c["name"], "temp": r["current"]["temperature_2m"], "code": r["current"]["weather_code"],
+            "max": r["daily"]["temperature_2m_max"][0], "min": r["daily"]["temperature_2m_min"][0]}
+
+
+# ---------------------------------------------------------------- Aspirateur Dreame (cloud Dreamehome)
+# Interface non officielle : routes et numéros de propriétés relevés par les projets libres (licence MIT)
+# Tasshack/dreame-vacuum et consolesplayingconsoles/dreamehome-client.
+DREAME = os.environ.get("DREAME_URL", "https://eu.iot.dreame.tech:13267").rstrip("/")
+D_CLIENT = "Basic ZHJlYW1lX2FwcHYxOkFQXmR2QHpAU1FZVnhOODg="      # identifiant public de l'application, commun à tous
+D_SALT = "RAylYC%fmSKp7%Tq"
+
+R_INFO = {"state": (2, 1), "error": (2, 2), "battery": (3, 1), "charging": (3, 2), "time": (4, 2), "area": (4, 3),
+          "task": (4, 7), "station": (4, 25), "progress": (4, 63), "shortcuts": (4, 48), "empty": (15, 5), "mode_raw": (4, 23),
+          "first": (12, 1), "total_time": (12, 2), "count": (12, 3), "total_area": (12, 4)}
+FAST = ("state", "error", "battery", "charging", "time", "area", "task", "station", "progress", "empty")
+# clé : (siid, piid, groupe, nom, type, valeurs)
+R_SET = {
+    "suction": (4, 4, "Nettoyage", "Puissance d'aspiration", "select", {0: "Silencieux", 1: "Standard", 2: "Fort", 3: "Turbo"}),
+    "water": (4, 5, "Nettoyage", "Humidité de la serpillière", "select", {1: "Faible", 2: "Moyenne", 3: "Élevée"}),
+    "resume": (4, 11, "Nettoyage", "Reprendre après la recharge", "bool", None),
+    "obstacle": (4, 21, "Nettoyage", "Éviter les obstacles", "bool", None),
+    "boost": (4, 12, "Tapis", "Aspiration renforcée sur les tapis", "bool", None),
+    "carpet": (4, 28, "Tapis", "Sensibilité aux tapis", "select", {1: "Faible", 2: "Moyenne", 3: "Élevée"}),
+    "dust": (15, 1, "Station", "Vidage automatique", "bool", None),
+    "quietdry": (28, 27, "Station", "Séchage silencieux", "bool", None),
+    "volume": (7, 1, "Son et sécurité", "Volume de la voix", "range", (0, 100)),
+    "dnd": (5, 1, "Son et sécurité", "Ne pas déranger", "bool", None),
+    "lock": (4, 27, "Son et sécurité", "Verrouillage enfant", "bool", None),
+}
+R_PARTS = {"main": (9, 2, "Brosse principale"), "side": (10, 2, "Brosse latérale"), "filter": (11, 1, "Filtre"),
+           "sensor": (16, 1, "Capteurs à nettoyer"), "mop": (18, 1, "Serpillière"), "soap": (20, 1, "Détergent")}
+R_ACT = {"start": (2, 1), "pause": (2, 2), "stop": (4, 2), "home": (3, 1), "find": (7, 1), "empty": (15, 1), "clear": (4, 3)}
+R_STATION = {"wash": "2,1", "dry": "3,1", "drystop": "3,0"}
+
+
+class Robot:
+    def __init__(self):
+        self.key, self.exp, self.n = None, 0, secrets.randbelow(10000)
+        self.lock = asyncio.Lock()
+        self.vals = {}
+        self.full = 0
+
+    async def post(self, path, body, form=False):
+        h = {"Authorization": D_CLIENT, "Tenant-Id": (cfg.get("dreame") or {}).get("tenant", "000000"), "User-Agent": "MaMaison/" + VERSION,
+             "Content-Type": "application/x-www-form-urlencoded" if form else "application/json"}
+        if self.key and not form:
+            h["Dreame-Auth"] = self.key
+        try:
+            async with S["http"].post(DREAME + path, data=body if form else json.dumps(body), headers=h,
+                                      timeout=aiohttp.ClientTimeout(total=12)) as r:
+                try:
+                    return r.status, json.loads(await r.text())
+                except ValueError:
+                    return r.status, {}
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            raise Err("Le service Dreamehome ne répond pas") from e
+
+    async def token(self, grant):
+        st, d = await self.post("/dreame-auth/oauth/token", "platform=IOS&scope=all&grant_type=" + grant, form=True)
+        if st == 200 and d.get("access_token"):
+            self.key, self.exp = d["access_token"], time.time() + int(d.get("expires_in") or 3600) - 300
+            c = cfg.setdefault("dreame", {})
+            c["refresh"] = d.get("refresh_token") or c.get("refresh")
+            c["tenant"] = d.get("tenant_id") or c.get("tenant", "000000")
+            store.save()
+            return
+        if st in (400, 401, 403) and d:
+            raise Err("Dreamehome refuse la connexion : " + str(d.get("error_description") or d.get("msg") or st)[:150])
+        raise Err(f"Dreamehome refuse la connexion (code {st})")
+
+    async def login(self, user, password):
+        # Le mot de passe sert une seule fois et n'est jamais enregistré : on garde un jeton renouvelable.
+        pw = hashlib.md5((password + D_SALT).encode()).hexdigest()
+        await self.token("password&username=" + quote(user, safe="") + "&password=" + pw + "&type=account")
+        r = await self.call("/dreame-user-iot/iotuserbind/device/listV2", {})
+        bots = [d for d in ((r or {}).get("page") or {}).get("records") or [] if ".vacuum." in str(d.get("model"))]
+        if not bots:
+            cfg.pop("dreame", None)
+            store.save()
+            raise Err("Aucun aspirateur sur ce compte Dreamehome (région Europe)")
+        d = bots[0]
+        cfg["dreame"].update(did=str(d["did"]), model=d.get("model"), host=str(d.get("bindDomain") or "").split(".")[0],
+                             name=d.get("customName") or (d.get("deviceInfo") or {}).get("displayName") or "Aspirateur",
+                             firmware=d.get("ver"), mac=d.get("mac"))
+        store.save()
+
+    async def call(self, path, body):
+        for attempt in (0, 1):
+            async with self.lock:
+                if not self.key or time.time() > self.exp:
+                    await self.token("refresh_token&refresh_token=" + quote(cfg["dreame"]["refresh"], safe=""))
+            tok = self.key
+            st, d = await self.post(path, body)
+            if st == 401 and not attempt:
+                if self.key == tok:
+                    self.key = None
+                continue
+            if st == 200 and d.get("code") == 0:
+                return d.get("data")
+            raise Err("L'aspirateur ne répond pas" + (f" ({str(d.get('msg'))[:80]})" if d.get("msg") else ""))
+
+    async def send(self, method, params):
+        c = cfg["dreame"]
+        self.n += 1
+        host = "-" + c["host"] if c.get("host") else ""
+        r = await self.call(f"/dreame-iot-com{host}/device/sendCommand", {"did": c["did"], "id": self.n, "data": {
+            "did": c["did"], "id": self.n, "method": method, "params": params}})
+        if not r or "result" not in r:
+            raise Err("L'aspirateur ne répond pas. Est-il allumé et connecté ?")
+        return r["result"]
+
+    async def read(self, ids):
+        did = cfg["dreame"]["did"]
+        for i in range(0, len(ids), 15):
+            for x in await self.send("get_properties", [{"did": did, "siid": a, "piid": b} for a, b in ids[i:i + 15]]) or []:
+                if x.get("code", 0) == 0 and x.get("value") is not None:
+                    self.vals[(x["siid"], x["piid"])] = x["value"]
+                else:
+                    self.vals.pop((x.get("siid"), x.get("piid")), None)
+
+    async def state(self):
+        if time.time() - self.full > 120:
+            await self.read(list(R_INFO.values()) + [v[:2] for v in R_SET.values()] + [v[:2] for v in R_PARTS.values()])
+            self.full = time.time()
+        else:
+            await self.read([R_INFO[k] for k in FAST if R_INFO[k] in self.vals])
+        v, c = self.vals, cfg["dreame"]
+        out = {k: v.get(i) for k, i in R_INFO.items()}
+        cuts = []
+        try:
+            for x in json.loads(out.pop("shortcuts") or "[]"):
+                cuts.append({"id": int(x["id"]), "name": base64.b64decode(x["name"]).decode("utf-8", "replace")})
+        except (ValueError, KeyError, TypeError):
+            pass
+        sets = []
+        for k, (a, b, group, label, kind, opt) in R_SET.items():
+            val = v.get((a, b))
+            if val is None or (kind == "select" and val not in opt) or (kind == "bool" and val not in (0, 1)):
+                continue
+            sets.append({"key": k, "group": group, "label": label, "kind": kind, "value": int(val),
+                         "options": list(opt.items()) if kind == "select" else opt})
+        out.update(name=c.get("name"), model=c.get("model"), firmware=c.get("firmware"), mac=c.get("mac"), shortcuts=cuts, settings=sets,
+                   parts=[{"key": k, "label": x[2], "left": v[x[:2]]} for k, x in R_PARTS.items() if x[:2] in v],
+                   can_empty=(15, 1) in v or (15, 5) in v, can_wash=(4, 25) in v)
+        return out
+
+    async def action(self, siid, aiid, args=()):
+        r = await self.send("action", {"did": cfg["dreame"]["did"], "siid": siid, "aiid": aiid, "in": list(args)})
+        if isinstance(r, dict) and r.get("code", 0) != 0:
+            raise Err(f"L'aspirateur a refusé la commande (code {r.get('code')})")
+
+    async def do(self, b):
+        w = b["do"]
+        if w in R_ACT:
+            await self.action(*R_ACT[w])
+        elif w in R_STATION:
+            await self.action(4, 4, [{"piid": 10, "value": R_STATION[w]}])
+        elif w == "shortcut":
+            await self.action(4, 1, [{"piid": 1, "value": 25}, {"piid": 10, "value": str(int(b["id"]))}])
+        elif w == "reset":
+            await self.action(R_PARTS[b["key"]][0], 1)
+            self.full = 0
+        elif w == "set":
+            a, p, _, _, kind, opt = R_SET[b["key"]]
+            val, cur = int(b["value"]), self.vals.get((a, p))
+            if cur is None or (kind == "select" and val not in opt) or (kind == "bool" and val not in (0, 1)) or (kind == "range" and not opt[0] <= val <= opt[1]):
+                raise Err("Réglage non disponible sur cet aspirateur")
+            val = bool(val) if isinstance(cur, bool) else val
+            r = await self.send("set_properties", [{"did": cfg["dreame"]["did"], "siid": a, "piid": p, "value": val}])
+            if isinstance(r, list) and r and r[0].get("code", 0) != 0:
+                raise Err("L'aspirateur a refusé ce réglage")
+            self.vals[(a, p)] = val
+        else:
+            raise Err("Action inconnue")
+
+
+robot = Robot()
+
+
+# ---------------------------------------------------------------- Mises à jour
+def vt(v):
+    if not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", str(v)):
+        raise Err("Numéro de version invalide")
+    return tuple(map(int, v.split(".")))
+
+
+def install(blob):
+    """Vérifie l'archive avant de toucher à quoi que ce soit, puis la met en place."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(blob))
+        names = [i for i in z.infolist() if not i.is_dir()]
+        if len(names) > 50 or sum(i.file_size for i in names) > 15_000_000:
+            raise Err("Archive trop grosse")
+        files = {}
+        for i in names:
+            m = re.fullmatch(r"ma-maison/(server\.py|VERSION|static/[A-Za-z0-9_\-]+\.[a-z0-9]+)", i.filename)
+            if m:
+                files[m[1]] = z.read(i)
+        ver = files["VERSION"].decode().strip()
+        compile(files["server.py"], "server.py", "exec")
+        files["static/index.html"]
+    except (zipfile.BadZipFile, KeyError, SyntaxError, UnicodeDecodeError) as e:
+        raise Err("Ce fichier n'est pas une mise à jour de Ma Maison") from e
+    if vt(ver) <= vt(VERSION):
+        raise Err(f"Cette version ({ver}) n'est pas plus récente que la tienne ({VERSION})")
+    tmp, cur, old = DATA / "app.tmp", DATA / "app", DATA / "app.old"
+    shutil.rmtree(tmp, ignore_errors=True)
+    (tmp / "static").mkdir(parents=True)
+    for n, c in files.items():
+        (tmp / n).write_bytes(c)
+    shutil.rmtree(old, ignore_errors=True)
+    if cur.exists():
+        cur.rename(old)
+    tmp.rename(cur)
+    asyncio.get_running_loop().call_later(1, os._exit, 42)     # le lanceur redémarre sur la nouvelle version
+    return ver
+
+
+UPD_URL = os.environ.get("UPDATE_URL", f"https://raw.githubusercontent.com/{REPO}/main").rstrip("/")
+
+
+async def update_get(name):
+    try:
+        async with S["http"].get(f"{UPD_URL}/{name}", timeout=aiohttp.ClientTimeout(total=30)) as r:
+            if r.status == 404:
+                raise Err("Aucune mise à jour publiée pour l'instant")
+            if r.status != 200:
+                raise Err(f"Serveur de mises à jour indisponible ({r.status})")
+            return await r.content.read(10_000_000)
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        raise Err("Serveur de mises à jour injoignable") from e
+
+
+async def update_check():
+    d = json.loads(await update_get("version.json"))
+    return {"version": d["version"], "notes": str(d.get("notes", ""))[:500], "sha256": d["sha256"], "new": vt(d["version"]) > vt(VERSION)}
+
+
+async def update_apply():
+    d = await update_check()
+    if not d["new"]:
+        raise Err("Tu as déjà la dernière version")
+    blob = await update_get("ma-maison.zip")
+    if not hmac.compare_digest(hashlib.sha256(blob).hexdigest(), d["sha256"]):
+        raise Err("Fichier de mise à jour abîmé, rien n'a été changé")
+    return install(blob)
+
+
+async def update_loop():
+    while True:
+        await asyncio.sleep(1800)
+        t = time.localtime()
+        if cfg.get("auto_update", True) and t.tm_hour == 4 and cfg.get("last_auto") != t.tm_yday:
+            cfg["last_auto"] = t.tm_yday
+            store.save()
+            try:
+                print("Mise à jour installée :", await update_apply(), flush=True)
+            except Exception as e:      # une panne ici ne doit jamais arrêter l'application
+                print("Mise à jour :", e, flush=True)
+
+
+# ---------------------------------------------------------------- Accès protégé par code
+fails = {"n": 0, "until": 0.0}
+
+
+def pin_hash(pin, salt):
+    return hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), 200_000).hex()
+
+
+def sha(t):
+    return hashlib.sha256(t.encode()).hexdigest()
+
+
+def logged(request):
+    t = request.cookies.get("mm", "")
+    return bool(t) and sha(t) in cfg.get("sessions", [])
+
+
+@web.middleware
+async def guard(request, handler):
+    p = request.path
+    try:
+        if p.startswith("/api/"):
+            if p not in ("/api/hello", "/api/login") and not logged(request):
+                return web.json_response({"error": "login"}, status=401)
+            if request.method == "POST" and request.content_type != "application/json":
+                return web.json_response({"error": "format"}, status=415)
+        resp = await handler(request)
+    except Err as e:
+        return web.json_response({"error": str(e)}, status=502)
+    except (KeyError, TypeError, ValueError, IndexError):
+        return web.json_response({"error": "Demande ou réponse inattendue"}, status=400)
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    return resp
+
+
+def check_pin(pin):
+    if time.time() < fails["until"]:
+        raise Err("Trop d'essais. Attends une minute.")
+    if not hmac.compare_digest(pin_hash(str(pin), cfg["pin"]["salt"]), cfg["pin"]["hash"]):
+        fails["n"] += 1
+        if fails["n"] >= 5:
+            fails.update(n=0, until=time.time() + 60)
+        raise Err("Code incorrect")
+    fails["n"] = 0
+
+
+R = web.RouteTableDef()
+
+
+@R.get("/api/hello")
+async def hello(request):
+    return web.json_response({"first": "pin" not in cfg, "logged": logged(request)})
+
+
+@R.post("/api/login")
+async def login(request):
+    pin = str((await request.json())["pin"])
+    if "pin" not in cfg:
+        if not re.fullmatch(r"\d{4,8}", pin):
+            raise Err("Choisis un code de 4 à 8 chiffres")
+        salt = secrets.token_hex(16)
+        cfg["pin"] = {"salt": salt, "hash": pin_hash(pin, salt)}
+    else:
+        check_pin(pin)
+    tok = secrets.token_urlsafe(32)
+    cfg["sessions"] = (cfg.get("sessions", []) + [sha(tok)])[-20:]
+    store.save()
+    resp = web.json_response({"ok": True})
+    resp.set_cookie("mm", tok, max_age=31536000, httponly=True, samesite="Strict")
+    return resp
+
+
+@R.get("/api/state")
+async def state(request):
+    jobs = {}
+    if cfg.get("fbx_token"):
+        jobs["freebox"] = cached("fbx", 3, fbx.info)
+        jobs["hosts"] = cached("hosts", 10, fbx.hosts)
+    if cfg.get("hue"):
+        jobs["hue"] = cached("hue", 2, hue_state)
+    if cfg.get("tv"):
+        jobs["tv"] = cached("tv", 4, tv.info)
+    if cfg.get("go2rtc"):
+        jobs["cams"] = cached("cams", 30, cams)
+    if (cfg.get("dreame") or {}).get("did"):
+        jobs["robot"] = cached("robot", 8 if "robot" in request.query else 45, robot.state)
+    if cfg.get("city"):
+        jobs["weather"] = cached("weather", 900, weather)
+    res = await asyncio.gather(*jobs.values(), return_exceptions=True)
+    out = {"errors": {}, "go2rtc": cfg.get("go2rtc"), "version": VERSION, "auto_update": cfg.get("auto_update", True), "setup": {
+        "freebox": bool(cfg.get("fbx_token")), "hue": (cfg.get("hue") or {}).get("ip"), "tv": (cfg.get("tv") or {}).get("ip"),
+        "dreame": (cfg.get("dreame") or {}).get("name"), "go2rtc": cfg.get("go2rtc"), "city": (cfg.get("city") or {}).get("name")}}
+    for k, v in zip(jobs, res):
+        if isinstance(v, Exception):
+            out["errors"][k] = str(v) if isinstance(v, Err) else "Réponse inattendue"
+        else:
+            out[k] = v
+    return web.json_response(out)
+
+
+@R.post("/api/do")
+async def do(request):
+    b = await request.json()
+    a = b["a"]
+    if a == "light":
+        allowed = {"on": bool, "bri": int, "ct": int, "hue": int, "sat": int}
+        body = {k: allowed[k](v) for k, v in b["set"].items() if k in allowed}
+        kind, sub = ("groups", "action") if b.get("group") else ("lights", "state")
+        await hue_req("PUT", f"/{cfg['hue']['user']}/{kind}/{int(b['id'])}/{sub}", body)
+        cache.pop("hue", None)
+    elif a == "key":
+        if b["key"] not in KEYS:
+            raise Err("Touche inconnue")
+        await tv.key(b["key"])
+    elif a == "tvpower":
+        info = await tv.info()
+        if info["on"]:
+            await tv.key("KEY_POWER")
+        else:
+            wol(cfg["tv"].get("mac"))
+        cache.pop("tv", None)
+    elif a == "app":
+        await req("POST", f"http://{cfg['tv']['ip']}:8001/api/v2/applications/{APPS[b['app']]}")
+    elif a == "robot":
+        await robot.do(b)
+        cache.pop("robot", None)
+    elif a == "wifi":
+        await fbx.call("PUT", "wifi/config/", {"enabled": bool(b["on"])})
+        cache.pop("fbx", None)
+    elif a == "reboot":
+        await fbx.call("POST", "system/reboot/")
+    elif a in ("rename", "wake"):
+        host = next((h for h in await fbx.hosts() if h["id"] == b["id"]), None)
+        if not host:
+            raise Err("Appareil introuvable")
+        if a == "wake":
+            wol(host["mac"])
+        else:
+            await fbx.call("PUT", "lan/browser/pub/" + quote(host["id"]) + "/", {"id": host["id"], "primary_name": str(b["name"])[:60]})
+            cache.pop("hosts", None)
+    else:
+        raise Err("Action inconnue")
+    return web.json_response({"ok": True})
+
+
+@R.post("/api/setup")
+async def setup(request):
+    b = await request.json()
+    w = b["what"]
+    out = {"ok": True}
+    if w == "freebox":
+        await fbx.pair()
+    elif w == "freebox_status":
+        out["status"] = await fbx.pair_status()
+    elif w == "hue":
+        await hue_pair(check_host(b["ip"]))
+    elif w == "tv":
+        ip = check_host(b["ip"])
+        if (cfg.get("tv") or {}).get("ip") != ip:
+            cfg["tv"] = {"ip": ip}
+            tv.ws = None
+        await tv.info()
+        await tv.connect(wait=30)
+        store.save()
+    elif w == "dreame":
+        await robot.login(str(b["user"]).strip(), str(b["password"]))
+        robot.full = 0
+    elif w == "go2rtc":
+        u = str(b["url"]).strip().rstrip("/")
+        if not re.fullmatch(r"https?://[A-Za-z0-9.\-]+(:\d+)?", u):
+            raise Err("Adresse invalide, exemple : http://192.168.1.10:1984")
+        r = await req("GET", u + "/api/streams")
+        cfg["go2rtc"] = u
+        store.save()
+        out["count"] = len(r or {})
+    elif w == "city":
+        r = await req("GET", "https://geocoding-api.open-meteo.com/v1/search", timeout=8,
+                      params={"name": str(b["city"])[:60], "count": 1, "language": "fr", "countryCode": "FR"})
+        if not r.get("results"):
+            raise Err("Ville introuvable")
+        c = r["results"][0]
+        cfg["city"] = {"name": c["name"], "lat": c["latitude"], "lon": c["longitude"]}
+        store.save()
+    elif w == "forget":
+        for k in {"freebox": ["fbx_token"], "hue": ["hue"], "tv": ["tv"], "go2rtc": ["go2rtc"], "city": ["city"], "dreame": ["dreame"]}[b["name"]]:
+            cfg.pop(k, None)
+        fbx.token = None
+        robot.key, robot.full, robot.vals = None, 0, {}
+        store.save()
+    else:
+        raise Err("Réglage inconnu")
+    cache.clear()
+    return web.json_response(out)
+
+
+@R.post("/api/update")
+async def update(request):
+    b = await request.json()
+    w = b["what"]
+    if w == "check":
+        return web.json_response(await update_check())
+    if w == "auto":
+        cfg["auto_update"] = bool(b["on"])
+        store.save()
+        return web.json_response({"ok": True})
+    if w == "apply":
+        return web.json_response({"version": await update_apply()})
+    if w == "file":     # remplacer le programme est sensible : on redemande le code
+        check_pin(b["pin"])
+        return web.json_response({"version": install(base64.b64decode(b["zip"]))})
+    raise Err("Action inconnue")
+
+
+@R.get("/api/cam")
+async def cam(request):
+    if not cfg.get("go2rtc"):
+        raise Err("Caméras non configurées")
+    name = request.query["src"]
+
+    async def grab():
+        try:
+            async with S["http"].get(cfg["go2rtc"] + "/api/frame.jpeg", params={"src": name},
+                                     timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status != 200:
+                    raise Err("Pas d'image")
+                return await r.read()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            raise Err("Caméra injoignable") from e
+    if name not in await cached("cams", 30, cams):
+        raise Err("Caméra inconnue")
+    return web.Response(body=await cached("img:" + name, 5, grab), content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@R.get("/")
+async def index(request):
+    return web.FileResponse(HERE / "static" / "index.html", headers={"Cache-Control": "no-cache"})
+
+
+async def life(app):
+    S["http"] = aiohttp.ClientSession()
+    task = asyncio.create_task(update_loop())
+    yield
+    task.cancel()
+    await S["http"].close()
+
+
+def make():
+    app = web.Application(middlewares=[guard], client_max_size=8 * 1024 * 1024)
+    app.cleanup_ctx.append(life)
+    app.add_routes(R)
+    app.router.add_static("/s/", HERE / "static")
+    return app
+
+
+if __name__ == "__main__":
+    web.run_app(make(), host="0.0.0.0", port=PORT, access_log=None)
