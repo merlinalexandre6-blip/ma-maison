@@ -1559,36 +1559,41 @@ async def tv_wgt(request):
     cfg["tvtokens"] = (cfg.get("tvtokens", []) + [sha(tok)])[-5:]
     store.save()
     conf = f"""<?xml version="1.0" encoding="UTF-8"?>
-<widget xmlns="http://www.w3.org/ns/widgets" xmlns:tizen="http://tizen.org/ns/widgets" id="{base}/tv" version="{VERSION}" viewmodes="maximized">
+<widget xmlns="http://www.w3.org/ns/widgets" xmlns:tizen="http://tizen.org/ns/widgets" id="{base}/tv" version="{VERSION}" viewmodes="fullscreen">
   <access origin="*" subdomains="true"></access>
-  <tizen:allow-navigation>*</tizen:allow-navigation>
   <tizen:application id="MaMaison01.MaMaison" package="MaMaison01" required_version="5.0"/>
   <content src="index.html"/>
-  <feature name="http://tizen.org/feature/screen.size.normal.1080.1920"/>
+  <feature name="http://tizen.org/feature/screen.size.all"/>
   <icon src="icon.png"/>
+  <tizen:metadata key="http://tizen.org/metadata/app_ui_type/base_screen_resolution" value="fullscreen"/>
   <name>Ma Maison</name>
   <tizen:privilege name="http://tizen.org/privilege/internet"/>
   <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
-  <tizen:profile name="tv-samsung"/>
-  <tizen:setting screen-orientation="landscape" context-menu="disable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
+  <tizen:profile name="tv"/>
+  <tizen:setting screen-orientation="auto-rotation" context-menu="enable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
 </widget>
 """
-    page = """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=1920"><title>Ma Maison</title><style>body{margin:0;background:#2a3038;color:#fff;font:36px sans-serif;text-align:center;padding-top:380px}</style></head>
-<body><h1>Ma Maison</h1><p id="m">Connexion au NAS...</p><p id="d" style="font-size:24px;color:#bbb"></p><script>
-var MM_BASE="@BASE@",MM_TOKEN="@TOK@",tries=0;
-function info(a,b){document.getElementById("m").innerHTML=a;document.getElementById("d").innerHTML=b||""}
-window.onerror=function(m,u,l){info("Erreur dans l'appli",m+" (ligne "+l+")")};
+    # Style et code dans des fichiers séparés : certains réglages de sécurité de Tizen refusent ce qui est écrit dans la page
+    page = """<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=1920"><title>Ma Maison</title><link rel="stylesheet" href="app.css"></head>
+<body bgcolor="#2a3038" text="#ffffff"><center><br><br><br><br><img src="icon.png" width="200" height="200" alt=""><h1>Ma Maison</h1><p id="m">D&eacute;marrage...</p><p id="d"></p></center><script src="app.js"></script></body></html>"""
+    css = "body{margin:0;background:#2a3038;color:#fff;font:36px sans-serif;text-align:center}#d{font-size:24px;color:#bbb}"
+    js = """var MM_BASE="@BASE@",MM_TOKEN="@TOK@",tries=0;
+function info(a,b){document.getElementById("m").textContent=a;document.getElementById("d").textContent=b||""}
+window.onerror=function(m,u,l){try{info("Erreur dans l'appli",m+" (ligne "+l+")")}catch(e){}};
 document.addEventListener("keydown",function(v){if(v.keyCode===10009){try{tizen.application.getCurrentApplication().exit()}catch(e){}}});
+function bad(w){info("Le NAS ne r\u00e9pond pas, nouvel essai...",MM_BASE+" : "+w+", essai "+tries);setTimeout(go,4000)}
 function go(){tries++;var x=new XMLHttpRequest();x.open("GET",MM_BASE+"/tv?t="+Date.now(),true);x.timeout=8000;
 x.onload=function(){if(x.status!==200){return bad("code "+x.status)}var h=x.responseText.split('src="/').join('src="'+MM_BASE+'/');document.open();document.write(h);document.close()};
 x.onerror=function(){bad("connexion refus\u00e9e")};x.ontimeout=function(){bad("pas de r\u00e9ponse")};x.send()}
-function bad(w){info("Le NAS ne r\u00e9pond pas, nouvel essai...",MM_BASE+" : "+w+", essai "+tries);setTimeout(go,4000)}
-setTimeout(go,300);
-</script></body></html>""".replace("@BASE@", base).replace("@TOK@", tok)
+info("Connexion au NAS...",MM_BASE);setTimeout(go,300);
+""".replace("@BASE@", base).replace("@TOK@", tok)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("config.xml", conf)
         z.writestr("index.html", page)
+        z.writestr("app.css", css)
+        z.writestr("app.js", js)
         z.write(HERE / "static" / "icon-512.png", "icon.png")
     return web.Response(body=buf.getvalue(), content_type="application/widget", headers={"Content-Disposition": 'attachment; filename="MaMaison.wgt"', "Cache-Control": "no-store"})
 

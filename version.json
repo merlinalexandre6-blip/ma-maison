@@ -1,5 +1,5 @@
 {
- "version": "2.2.0",
- "notes": "Appli télé refaite : plus fiable, sans code à taper, et messages d'erreur à l'écran. MaMaison.wgt est à retélécharger.",
- "sha256": "dd5ea2b8ce9d39e8cd4fd647b35fb542456cc86f3e1d1f499581cf7e441097f8"
+ "version": "2.2.1",
+ "notes": "Appli télé : correction de l'écran noir. MaMaison.wgt est à retélécharger.",
+ "sha256": "f7c6a23383d9c9d59f43891bbcde7fbcd050e2a93cc5eb4fa68f991214d7ef8d"
 }
