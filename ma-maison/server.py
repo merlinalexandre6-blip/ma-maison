@@ -1153,9 +1153,15 @@ def sha(t):
     return hashlib.sha256(t.encode()).hexdigest()
 
 
+def tv_token(request):
+    """Jeton de l'appli télé : propre à elle, glissé dans le fichier installé, et jamais le code d'accès."""
+    t = request.headers.get("X-MM") or (request.query.get("k") if request.method == "GET" else "") or ""
+    return bool(t) and sha(t) in cfg.get("tvtokens", [])
+
+
 def logged(request):
     t = request.cookies.get("mm", "")
-    return bool(t) and sha(t) in cfg.get("sessions", [])
+    return bool(t) and sha(t) in cfg.get("sessions", []) or tv_token(request)
 
 
 @web.middleware
@@ -1163,17 +1169,23 @@ async def guard(request, handler):
     p = request.path
     try:
         if p.startswith("/api/"):
-            if p not in ("/api/hello", "/api/login") and not logged(request):
-                return web.json_response({"error": "login"}, status=401)
+            if request.method == "OPTIONS":
+                return web.Response(status=204, headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "content-type, x-mm",
+                                                         "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Max-Age": "86400"} if p != "/api/login" else {})
+            # les adresses de lecture contiennent un identifiant aléatoire de 64 bits, valable le temps du film
+            if p not in ("/api/hello", "/api/login") and not p.startswith("/api/media/hls/") and not logged(request):
+                return web.json_response({"error": "login"}, status=401, headers={"Access-Control-Allow-Origin": "*"})
             if request.method == "POST" and request.content_type != "application/json":
                 return web.json_response({"error": "format"}, status=415)
         resp = await handler(request)
     except Err as e:
-        return web.json_response({"error": str(e)}, status=502)
+        return web.json_response({"error": str(e)}, status=502, headers={"Access-Control-Allow-Origin": "*"} if tv_token(request) else {})
     except (KeyError, TypeError, ValueError, IndexError):
         return web.json_response({"error": "Demande ou réponse inattendue"}, status=400)
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("X-Frame-Options", "DENY")
+    if tv_token(request) or p in ("/tv", "/tv-rtc.js") or p.startswith(("/s/", "/api/media/hls/")):
+        resp.headers.setdefault("Access-Control-Allow-Origin", "*")
     return resp
 
 
@@ -1532,15 +1544,24 @@ async def tv_page(request):
     return web.FileResponse(HERE / "static" / "tv.html", headers={"Cache-Control": "no-cache"})
 
 
+@R.get("/tv-rtc.js")
+async def tv_rtc(request):
+    return web.Response(text=(HERE / "static" / "video-rtc.js").read_text().replace("export class", "class"), content_type="text/javascript")
+
+
 @R.get("/tv.wgt")
 async def tv_wgt(request):
-    """Coquille à installer sur la télé Samsung : elle ouvre la page /tv de ce NAS."""
+    """Appli pour la télé Samsung. Elle garde sa propre page et y charge l'écran à jour depuis ce NAS."""
+    if not logged(request):
+        raise web.HTTPFound("/")
     host = check_host(request.host)
-    base, name = f"http://{host}", host.split(":")[0]
+    base, tok = f"http://{host}", secrets.token_urlsafe(32)
+    cfg["tvtokens"] = (cfg.get("tvtokens", []) + [sha(tok)])[-5:]
+    store.save()
     conf = f"""<?xml version="1.0" encoding="UTF-8"?>
-<widget xmlns="http://www.w3.org/ns/widgets" xmlns:tizen="http://tizen.org/ns/widgets" id="{base}/tv" version="1.0.0" viewmodes="maximized">
+<widget xmlns="http://www.w3.org/ns/widgets" xmlns:tizen="http://tizen.org/ns/widgets" id="{base}/tv" version="{VERSION}" viewmodes="maximized">
   <access origin="*" subdomains="true"></access>
-  <tizen:allow-navigation>{name}</tizen:allow-navigation>
+  <tizen:allow-navigation>*</tizen:allow-navigation>
   <tizen:application id="MaMaison01.MaMaison" package="MaMaison01" required_version="5.0"/>
   <content src="index.html"/>
   <feature name="http://tizen.org/feature/screen.size.normal.1080.1920"/>
@@ -1552,23 +1573,24 @@ async def tv_wgt(request):
   <tizen:setting screen-orientation="landscape" context-menu="disable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
 </widget>
 """
-    page = """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Ma Maison</title><style>body{margin:0;height:100vh;display:grid;place-content:center;text-align:center;background:#14171c;color:#eef1f4;font:36px sans-serif}</style></head>
-<body><div><h1>Ma Maison</h1><p id="m">Connexion au NAS…</p></div><script>
-var B="@BASE@",seen=false;
-function quit(){try{tizen.application.getCurrentApplication().exit()}catch(e){}}
-try{["MediaPlay","MediaPause","MediaPlayPause","MediaStop","MediaFastForward","MediaRewind","0","1","2","3","4","5","6","7","8","9"].forEach(function(k){try{tizen.tvinputdevice.registerKey(k)}catch(e){}})}catch(e){}
-try{seen=sessionStorage.getItem("seen")==="1"}catch(e){}
-addEventListener("pageshow",function(v){if(v.persisted)quit()});
-addEventListener("keydown",function(v){if(v.keyCode===10009)quit()});
-function go(){var i=new Image();i.onload=function(){try{sessionStorage.setItem("seen","1")}catch(e){}location.href=B+"/tv"};i.onerror=function(){document.getElementById("m").textContent="Le NAS ne répond pas ("+B+"). Nouvel essai…";setTimeout(go,4000)};i.src=B+"/s/icon-180.png?t="+Date.now()}
-var nav=(performance.getEntriesByType("navigation")[0]||{}).type;addEventListener("load",function(){setTimeout(function(){if(seen&&nav==="back_forward"){quit()}else go()},150)});
-</script></body></html>""".replace("@BASE@", base)
+    page = """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=1920"><title>Ma Maison</title><style>body{margin:0;background:#2a3038;color:#fff;font:36px sans-serif;text-align:center;padding-top:380px}</style></head>
+<body><h1>Ma Maison</h1><p id="m">Connexion au NAS...</p><p id="d" style="font-size:24px;color:#bbb"></p><script>
+var MM_BASE="@BASE@",MM_TOKEN="@TOK@",tries=0;
+function info(a,b){document.getElementById("m").innerHTML=a;document.getElementById("d").innerHTML=b||""}
+window.onerror=function(m,u,l){info("Erreur dans l'appli",m+" (ligne "+l+")")};
+document.addEventListener("keydown",function(v){if(v.keyCode===10009){try{tizen.application.getCurrentApplication().exit()}catch(e){}}});
+function go(){tries++;var x=new XMLHttpRequest();x.open("GET",MM_BASE+"/tv?t="+Date.now(),true);x.timeout=8000;
+x.onload=function(){if(x.status!==200){return bad("code "+x.status)}var h=x.responseText.split('src="/').join('src="'+MM_BASE+'/');document.open();document.write(h);document.close()};
+x.onerror=function(){bad("connexion refus\u00e9e")};x.ontimeout=function(){bad("pas de r\u00e9ponse")};x.send()}
+function bad(w){info("Le NAS ne r\u00e9pond pas, nouvel essai...",MM_BASE+" : "+w+", essai "+tries);setTimeout(go,4000)}
+setTimeout(go,300);
+</script></body></html>""".replace("@BASE@", base).replace("@TOK@", tok)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("config.xml", conf)
         z.writestr("index.html", page)
         z.write(HERE / "static" / "icon-512.png", "icon.png")
-    return web.Response(body=buf.getvalue(), content_type="application/widget", headers={"Content-Disposition": 'attachment; filename="MaMaison.wgt"'})
+    return web.Response(body=buf.getvalue(), content_type="application/widget", headers={"Content-Disposition": 'attachment; filename="MaMaison.wgt"', "Cache-Control": "no-store"})
 
 
 @R.get("/")

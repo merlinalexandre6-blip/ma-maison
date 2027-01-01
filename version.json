@@ -1,5 +1,5 @@
 {
- "version": "2.1.1",
- "notes": "Appli télé : la touche Retour ferme bien l'application.",
- "sha256": "0d10bf6674b6d67541f62813761675defef9a47aa0eb4cd789c474f8e6932f19"
+ "version": "2.2.0",
+ "notes": "Appli télé refaite : plus fiable, sans code à taper, et messages d'erreur à l'écran. MaMaison.wgt est à retélécharger.",
+ "sha256": "dd5ea2b8ce9d39e8cd4fd647b35fb542456cc86f3e1d1f499581cf7e441097f8"
 }
